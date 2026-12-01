@@ -21,7 +21,7 @@ import { PROVIDERS, READER_SETTINGS_KEY, describeError, type Tts } from "./tts";
 import type { Library } from "./library";
 import { NotImageError, type Images } from "./images";
 import { savedTexts, type Backup } from "./backup";
-import { bookCatalog, chapterText, findChapter, safeName, textFileContent, type BookRow } from "./library";
+import { bookCatalog, chapterAfter, chapterText, findChapter, safeName, textFileContent, type BookRow } from "./library";
 import { PROGRESS_KEY, type Books } from "./books";
 import { READER_PRIORITY, type Jobs } from "./jobs";
 import type { Planner } from "./planner";
@@ -579,7 +579,12 @@ export function createApp(d: AppDeps): Hono {
       return c.json({ error: "参数错误" }, 400);
     }
     try {
-      return c.json(await d.source.page(book, chapter, page, c.req.query("refresh") === "1"));
+      const content = await d.source.page(book, chapter, page, c.req.query("refresh") === "1");
+      // A chapter's last page goes on to the next chapter of the saved catalog: the page's own
+      // link is as old as the cached page and misses chapters the site added since.
+      const saved = content.nextType === "same-chapter-page" ? undefined : d.books.get(book);
+      const next = saved && chapterAfter(bookCatalog(saved), content.chapterId);
+      return c.json(next ? { ...content, nextType: "next-chapter", nextUrl: d.source.pageUrl(book, next, 0) } : content);
     } catch (err) {
       return errorResponse(c, err);
     }
