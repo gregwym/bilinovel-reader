@@ -191,8 +191,9 @@ export class SiteSource {
   /** A chapter page: from the database, or fetched and stored. */
   page(bookId: string, chapterId: string, pageIndex: number, refresh = false, background = false): Promise<PageContent> {
     const cached = refresh ? undefined : this.cachedPage(bookId, chapterId, pageIndex);
-    if (cached && !cached.incomplete) return Promise.resolve(cached);
-    // An incomplete page is asked for again; what was kept stays when that fails.
+    if (cached && !cached.incomplete && cached.nextType !== "end") return Promise.resolve(cached);
+    // An incomplete page, or a last page (the site may have added chapters since),
+    // is asked for again; what was kept stays when that fails.
     if (cached) return this.fetch(bookId, chapterId, pageIndex, background).catch(() => cached);
     return this.fetch(bookId, chapterId, pageIndex, background).catch((err: unknown) => {
       const saved = this.backup?.(bookId, chapterId, pageIndex);
