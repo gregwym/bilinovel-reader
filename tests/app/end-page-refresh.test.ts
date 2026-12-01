@@ -19,6 +19,8 @@ const pageHtml = `<script>var ReadParams={url_previous:'/novel/5370/344177.html'
   url_next:'/novel/5370/344851.html',articleid:'5370',chapterid:'344178',articlename:'书',chaptername:'第十章'};</script>
   <h1 id="atitle">第十章</h1><div id="acontent"><p>本章最后一段。</p></div>
   <div id="footlink"><a class="prevlink" href="/novel/5370/344177.html">上一章</a><a class="nextlink" href="/novel/5370/344851.html">下一章</a></div>`;
+// HTTP 200 with only the start of the chapter (as the site sends without its `night` cookie).
+const partialHtml = pageHtml.replace("<p>本章最后一段。</p>", "<p>本章开头的一段文字，源站只发来了这么多，后面的内容没有加载出来。</p><p>內容加載失敗！請刷新或更換瀏覽器</p>");
 const stale: PageContent = {
   bookId: "5370", bookTitle: "书", chapterId: "344178", chapterTitle: "第十章", pageIndex: 0, url: u("344178"), chapterUrl: u("344178"),
   paragraphs: [{ id: "344178:0:0", text: "本章最后一段。" }], nextType: "end", nextUrl: `${origin}/novel/5370/catalog`,
@@ -59,6 +61,15 @@ it("asks the site again for a cached last page, so chapters added since then are
   // No longer a last page: served from the cache again.
   await open();
   expect(requests).toEqual([u("344178")]);
+});
+
+it("keeps a complete cached last page when the site sends only part of it", async () => {
+  let site = () => new Response(partialHtml);
+  const { s, open } = setup(() => site());
+  expect(await open()).toMatchObject({ nextType: "end", paragraphs: stale.paragraphs });
+  expect(s.source.cachedPage("5370", "344178", 0)).toEqual(stale);
+  site = () => new Response("gone", { status: 404 });
+  expect(await open()).toMatchObject({ paragraphs: stale.paragraphs });
 });
 
 it("keeps the cached last page when the site cannot be reached", async () => {

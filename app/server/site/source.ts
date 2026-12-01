@@ -242,6 +242,9 @@ export class SiteSource {
       throw err;
     }
     if (page.incomplete) this.fail(incompleteError(page), url);
+    // A partial page never replaces a complete one (a last page is asked for again, see `page`).
+    const kept = page.incomplete ? this.cachedPage(page.bookId, page.chapterId, page.pageIndex) : undefined;
+    if (kept && !kept.incomplete) return kept;
     this.db.run(
       `insert into pages (book_id, chapter_id, page_index, data, fetched_at) values (?, ?, ?, ?, ?)
        on conflict (book_id, chapter_id, page_index) do update set data = excluded.data, fetched_at = excluded.fetched_at`,
