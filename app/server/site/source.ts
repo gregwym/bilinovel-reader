@@ -191,8 +191,9 @@ export class SiteSource {
   /** A chapter page: from the database, or fetched and stored. */
   page(bookId: string, chapterId: string, pageIndex: number, refresh = false, background = false): Promise<PageContent> {
     const cached = refresh ? undefined : this.cachedPage(bookId, chapterId, pageIndex);
-    if (cached && !cached.incomplete) return Promise.resolve(cached);
-    // An incomplete page is asked for again; what was kept stays when that fails.
+    if (cached && !cached.incomplete && cached.nextType !== "end") return Promise.resolve(cached);
+    // An incomplete page, or a last page (the site may have added chapters since),
+    // is asked for again; what was kept stays when that fails.
     if (cached) return this.fetch(bookId, chapterId, pageIndex, background).catch(() => cached);
     return this.fetch(bookId, chapterId, pageIndex, background).catch((err: unknown) => {
       const saved = this.backup?.(bookId, chapterId, pageIndex);
@@ -241,6 +242,9 @@ export class SiteSource {
       throw err;
     }
     if (page.incomplete) this.fail(incompleteError(page), url);
+    // A partial page never replaces a complete one (a last page is asked for again, see `page`).
+    const kept = page.incomplete ? this.cachedPage(page.bookId, page.chapterId, page.pageIndex) : undefined;
+    if (kept && !kept.incomplete) return kept;
     this.db.run(
       `insert into pages (book_id, chapter_id, page_index, data, fetched_at) values (?, ?, ?, ?, ?)
        on conflict (book_id, chapter_id, page_index) do update set data = excluded.data, fetched_at = excluded.fetched_at`,
