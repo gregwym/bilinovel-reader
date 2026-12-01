@@ -89,6 +89,13 @@ export function findChapter(catalog: Catalog | undefined, chapterId: string): Ch
   return undefined;
 }
 
+/** The chapter listed after `chapterId`, if the catalog links one (none after the last, or before an unlinked entry). */
+export function chapterAfter(catalog: Catalog | undefined, chapterId: string): string | undefined {
+  const chapters = (catalog?.volumes ?? []).flatMap((v) => v.chapters);
+  const i = chapters.findIndex((ch) => ch.chapterId === chapterId);
+  return i < 0 ? undefined : chapters[i + 1]?.chapterId;
+}
+
 /** A safe file or folder name (any OS, any NAS share). */
 export function safeName(s: string, fallback = "未命名"): string {
   const out = s
