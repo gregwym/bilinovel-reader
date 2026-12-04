@@ -19,7 +19,7 @@ it("keeps every cached page when upgrading from a version before 0.10.21", () =>
   const raw = new DatabaseSync(file);
   const latest = Number((raw.prepare("pragma user_version").get() as { user_version: number }).user_version);
   // Back to the schema before the no-op migration (version 3), with pages from before and after 2026-11-04 04:10 UTC.
-  raw.exec("drop index chapter_audio_default; alter table chapter_audio rename to chapter_audio_v7; create table chapter_audio as select book_id, chapter_id, profile, file, bytes, duration, updated_at from chapter_audio_v7; drop table chapter_audio_v7; alter table jobs drop column partial; drop table chapter_backup; drop table backup_images; pragma user_version = 3");
+  raw.exec("drop index chapter_audio_default; alter table chapter_audio rename to chapter_audio_v7; create table chapter_audio as select book_id, chapter_id, profile, file, bytes, duration, updated_at from chapter_audio_v7; drop table chapter_audio_v7; alter table jobs drop column generation_mode; alter table jobs drop column partial; drop table chapter_backup; drop table backup_images; pragma user_version = 3");
   const add = raw.prepare("insert into pages values ('5370', ?, 0, '{}', ?)");
   add.run("288334", Date.parse("2026-11-03T12:00:00Z"));
   add.run("288458", Date.parse("2026-11-04T04:30:00Z"));
@@ -41,7 +41,8 @@ it("migrates existing audio records without changing files, and enforces one def
   legacy.exec(`create table chapter_audio (
     book_id text not null, chapter_id text not null, profile text not null,
     file text not null, bytes integer not null, duration real, updated_at integer not null,
-    primary key (book_id, chapter_id)); pragma user_version = 6;`);
+    primary key (book_id, chapter_id));
+    create table jobs (kind text not null, profile text not null); pragma user_version = 6;`);
   legacy.prepare("insert into chapter_audio values(?,?,?,?,?,?,?)").run("10", "100", "fish|s2.1-pro-free|55b8a77225e8423bbde90e0b9c1a85c3", "作者/书/001 章节.mp3", 1234, 60, 111);
   legacy.close();
   const db = new Db(file);

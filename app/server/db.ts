@@ -118,6 +118,9 @@ const MIGRATIONS = [
     select book_id, chapter_id, profile, file, bytes, duration, updated_at from chapter_audio_old;
   drop table chapter_audio_old;
   create unique index chapter_audio_default on chapter_audio (book_id, chapter_id) where is_default = 1;
+  alter table jobs add column generation_mode text not null default 'missing' check (generation_mode in ('missing', 'current'));
+  -- Before versions, an export's profile was the generator, never a version selection.
+  update jobs set profile = '' where kind = 'export';
   `,
 ];
 

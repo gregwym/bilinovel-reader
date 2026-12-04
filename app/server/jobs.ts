@@ -3,7 +3,7 @@ import { mkdir, rename, rm } from "node:fs/promises";
 import { dirname } from "node:path";
 import { ContentUnavailableError, FetchError, type CatalogChapter } from "../../src/adapters/types";
 import { SpeechEngineError } from "../../src/speech/SpeechEngine";
-import type { JobInfo, JobKind, JobReason, JobStatus, JobsOverview, PageProvider, ProviderBlock } from "../shared/api";
+import type { GenerationMode, JobInfo, JobKind, JobReason, JobStatus, JobsOverview, PageProvider, ProviderBlock } from "../shared/api";
 import type { Db } from "./db";
 import type { Ffmpeg } from "./audio/ffmpeg";
 import { incompleteError, type SiteSource } from "./site/source";
@@ -17,6 +17,7 @@ interface JobRow {
   target: string;
   title: string;
   profile: string;
+  generation_mode: GenerationMode;
   reason: JobReason;
   priority: number;
   status: JobStatus;
@@ -110,12 +111,14 @@ export class Jobs {
   // -------------------------------------------------------------------------
   // Queue
 
-  private active(bookId: string, kind: JobKind, target: string, profile = ""): JobRow | undefined {
+  private active(bookId: string, kind: JobKind, target: string, profile = "", mode: GenerationMode = "missing"): JobRow | undefined {
     return this.db.get<JobRow>(
-      "select * from jobs where book_id = ? and kind = ? and target = ? and profile = ? and status in ('queued', 'running')",
+      `select * from jobs where book_id = ? and kind = ? and target = ? and generation_mode = ?
+       and (profile = ? or (kind = 'chapter' and generation_mode = 'missing')) and status in ('queued', 'running')`,
       bookId,
       kind,
       target,
+      mode,
       profile,
     );
   }
@@ -124,8 +127,9 @@ export class Jobs {
    * Queues a chapter (no-op when one is already queued; a manual request raises its priority).
    * `partial`: the user confirmed voicing it even when the site sends only part of its text.
    */
-  enqueueChapter(bookId: string, chapterId: string, title: string, reason: JobReason, partial = false, profile = this.tts.captureProfile()): number {
-    const existing = this.active(bookId, "chapter", chapterId, profile);
+  enqueueChapter(bookId: string, chapterId: string, title: string, reason: JobReason, partial = false, mode: GenerationMode = "missing"): number {
+    const profile = this.tts.captureProfile();
+    const existing = this.active(bookId, "chapter", chapterId, profile, mode);
     if (existing) {
       if (PRIORITY[reason] > existing.priority) {
         this.db.run("update jobs set priority = ?, reason = ? where id = ?", PRIORITY[reason], reason, existing.id);
@@ -133,7 +137,7 @@ export class Jobs {
       if (partial && !existing.partial) this.db.run("update jobs set partial = 1 where id = ?", existing.id);
       return existing.id;
     }
-    const id = this.insert("chapter", bookId, chapterId, title, reason, partial, profile);
+    const id = this.insert("chapter", bookId, chapterId, title, reason, partial, profile, mode);
     this.kick();
     return id;
   }
@@ -181,11 +185,11 @@ export class Jobs {
     }
   }
 
-  private insert(kind: JobKind, bookId: string, target: string, title: string, reason: JobReason, partial = false, profile = ""): number {
+  private insert(kind: JobKind, bookId: string, target: string, title: string, reason: JobReason, partial = false, profile = "", mode: GenerationMode = "missing"): number {
     const t = this.now();
     return this.db.run(
-      `insert into jobs (kind, book_id, target, title, profile, reason, priority, status, partial, created_at, updated_at)
-       values (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`,
+      `insert into jobs (kind, book_id, target, title, profile, reason, priority, status, partial, created_at, updated_at, generation_mode)
+       values (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)`,
       kind,
       bookId,
       target,
@@ -196,6 +200,7 @@ export class Jobs {
       partial ? 1 : 0,
       t,
       t,
+      mode,
     ).lastInsertRowid;
   }
 
@@ -458,12 +463,13 @@ export class Jobs {
   private async runChapter(job: JobRow): Promise<void> {
     const book = this.library.book(job.book_id);
     if (!book) throw new Error("书籍已删除");
+    const ready = () => this.library.versions(book.id, job.target).some((v) => job.generation_mode === "missing" || v.id === job.profile);
+    if (ready()) return;
     const profile = this.tts.parseProfileId(job.profile);
     if (!profile || (profile.provider === "gemini" && profile.style === undefined)) {
       throw new Error("任务的生成配置已无法还原，请取消后重新提交");
     }
     const profileId = job.profile;
-    if (this.library.audio(book.id, job.target, profileId)) return;
 
     this.update(job.id, { message: "获取正文…" });
     const pages = await this.source.chapterPages(book.id, job.target, (n) =>
@@ -471,6 +477,7 @@ export class Jobs {
       true,
     );
     this.checkCancelled(job.id);
+    if (ready()) return;
     // Never voice a chapter the site sent only part of (wait and ask again),
     // unless the user confirmed it.
     const partial = pages.find((p) => p.incomplete);
@@ -532,8 +539,8 @@ export class Jobs {
 
   /**
    * Chapter files made before segments were kept inside them: their segments
-   * still have their own copy. While no job runs, the chapter file is made
-   * again from those segments (no requests, no ffmpeg) and the copies go.
+   * still have their own copy. While no job runs, matching copies become
+   * ranges of the saved MP3; the complete file is never rewritten.
    * Returns how many chapters were done.
    */
   compact(): Promise<number> {

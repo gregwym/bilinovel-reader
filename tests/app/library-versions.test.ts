@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, expect, it, vi } from "vitest";
+import { DatabaseSync } from "node:sqlite";
 import { loadConfig } from "../../app/server/config";
 import { createServices } from "../../app/server/services";
 import { createApp } from "../../app/server/http";
@@ -130,6 +131,88 @@ it("locks generation configuration at enqueue, including Gemini directions", asy
   const snapshot = s.tts.captureProfile();
   s.settings.update({ tts: { ...s.settings.get().tts, geminiStyle: "另一种风格" } });
   expect(s.tts.parseProfileId(snapshot)?.style).toBe("轻声朗读");
+});
+
+it("keeps saved MP3 bytes during the first idle compaction, including files at an old catalog path", async () => {
+  const { s, generate } = setup();
+  const original = await generate();
+  await s.tts.release(original.file, true);
+  const file = s.library.abs(original.file);
+  const bytes = readFileSync(file);
+  const book = s.books.get("10")!;
+  const catalog = JSON.parse(book.catalog!) as { volumes: { chapters: { title: string }[] }[] };
+  catalog.volumes[0].chapters[0].title = "目录更新后的章名";
+  s.db.run("update books set catalog = ? where id = '10'", JSON.stringify(catalog));
+  expect(await s.jobs.compact()).toBe(0);
+  expect(s.library.audio("10", "100")?.file).toBe(original.file);
+  expect(readFileSync(file)).toEqual(bytes);
+
+  // A saved file may have tags absent from its independent segment copies.
+  // Deduplicating those copies must not replace the complete resource either.
+  s.db.run("update books set catalog = ? where id = '10'", book.catalog);
+  const tagged = Buffer.concat([bytes, Buffer.from("legacy audio metadata")]);
+  writeFileSync(file, tagged);
+  s.db.run("update chapter_audio set bytes = ?, updated_at = updated_at + 1 where book_id = '10' and chapter_id = '100'", tagged.length);
+  expect(await s.jobs.compact()).toBe(0);
+  expect(readFileSync(file)).toEqual(tagged);
+});
+
+it("ordinary fills stay missing-only across configuration changes and only explicit requests add a version", async () => {
+  const { s, send, requests, generate } = setup();
+  const original = s.tts.captureProfile();
+  await send("POST", "/api/books/10/generate", { chapters: ["100"] });
+  s.settings.update({ tts: { ...s.settings.get().tts, fishModel: "s3-pro-free" } });
+  await send("POST", "/api/books/10/generate", { chapters: ["100"] });
+  const changed = s.tts.captureProfile();
+  s.jobs.setPaused(false);
+  for (let n = 0; s.jobs.overview().counts.queued + s.jobs.overview().counts.running && n < 200; n++) await new Promise((r) => setTimeout(r, 10));
+  expect(requests.map((r) => r.model)).toEqual(["s2.1-pro-free"]);
+  expect(s.library.versions("10", "100").map((v) => v.id)).toEqual([original]);
+
+  await send("POST", "/api/books/10/generate", { chapters: ["100"], mode: "current" });
+  for (let n = 0; !s.library.audio("10", "100", changed) && n < 200; n++) await new Promise((r) => setTimeout(r, 10));
+  expect(s.library.versions("10", "100")).toHaveLength(2);
+  expect(requests.map((r) => r.model)).toEqual(["s2.1-pro-free", "s3-pro-free"]);
+
+  // A complete resource arriving after enqueue also makes an ordinary fill a no-op.
+  s.jobs.setPaused(true);
+  await send("POST", "/api/books/10/generate", { chapters: ["101"] });
+  await generate(original, "101");
+  const before = requests.length;
+  s.jobs.setPaused(false);
+  for (let n = 0; s.jobs.overview().counts.queued + s.jobs.overview().counts.running && n < 200; n++) await new Promise((r) => setTimeout(r, 10));
+  expect(requests).toHaveLength(before);
+  expect(s.library.versions("10", "101").map((v) => v.id)).toEqual([original]);
+});
+
+it("upgrades a v6 queued default export without treating its saved generator as a selected version", async () => {
+  const { s, generate, config } = setup();
+  const first = await generate();
+  const second = await generate(first.profile, "101");
+  s.settings.update({ tts: { ...s.settings.get().tts, fishModel: "s3-pro-free" } });
+  // v6 wrote the generator into every job, even default exports that ignored it.
+  const id = s.jobs.enqueueExport("10", 0, "旧默认导出", s.tts.captureProfile());
+  await s.backup.idle();
+  s.jobs.stop();
+  opened.splice(opened.indexOf(s), 1);
+  s.db.close();
+  const raw = new DatabaseSync(join(config.dataDir, "library.db"));
+  raw.exec(`drop index chapter_audio_default;
+    alter table chapter_audio rename to chapter_audio_v7;
+    create table chapter_audio as select book_id, chapter_id, profile, file, bytes, duration, updated_at from chapter_audio_v7;
+    drop table chapter_audio_v7;
+    create table jobs_v6 as select id, kind, book_id, target, title, profile, reason, priority, status, progress, message, error,
+      attempts, not_before, created_at, updated_at, partial from jobs;
+    drop table jobs; alter table jobs_v6 rename to jobs;
+    pragma user_version = 6;`);
+  raw.close();
+  const restored = createServices(config, "test", { fetch: async () => { throw new Error("offline"); } });
+  opened.push(restored);
+  const exported = vi.spyOn(restored.ffmpeg, "m4b");
+  restored.jobs.setPaused(false);
+  for (let n = 0; restored.jobs.overview().counts.queued + restored.jobs.overview().counts.running && n < 200; n++) await new Promise((r) => setTimeout(r, 10));
+  expect(restored.db.get<{ status: string; error: string }>("select status, error from jobs where id = ?", id)).toMatchObject({ status: "done", error: null });
+  expect(exported.mock.calls[0][0]).toEqual([restored.library.abs(first.file), restored.library.abs(second.file)]);
 });
 
 it("never fetches missing resources or queues generation from reader reads or reading preferences", async () => {

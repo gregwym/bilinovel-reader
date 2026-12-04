@@ -56,6 +56,8 @@ export type JobStatus = "queued" | "running" | "done" | "failed" | "cancelled";
 export type JobKind = "chapter" | "text" | "export";
 /** Why a chapter was queued: following the reading position, or asked for. */
 export type JobReason = "follow" | "manual";
+/** missing: any complete resource suffices; current: explicitly add the captured profile. */
+export type GenerationMode = "missing" | "current";
 
 export interface JobInfo {
   id: number;

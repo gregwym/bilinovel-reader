@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -243,7 +243,12 @@ describe("library server", () => {
     await services.tts.release(row.file, true);
     expect(services.db.all("select key from segments where start is not null")).toHaveLength(0);
     expect((await services.library.stats()).segmentFiles).toBe(3);
+    const file = services.library.abs(row.file);
+    const before = statSync(file);
+    const bytes = readFileSync(file);
     await services.jobs.compact();
+    expect(statSync(file)).toMatchObject({ ino: before.ino, mtimeMs: before.mtimeMs });
+    expect(readFileSync(file)).toEqual(bytes);
     expectSegmentsInChapter();
     expect((await services.library.stats()).segmentFiles).toBe(0);
     const audio = await call("/api/books/5369/chapters/180204/segments/2/audio");

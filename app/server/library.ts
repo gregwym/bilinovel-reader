@@ -315,6 +315,10 @@ export class Library {
     try {
       joined = await this.joinFrames(parts, tags, tmp);
       if (!joined && joinOnly) return undefined;
+      if (joinOnly) {
+        // Compaction may deduplicate identical data, never replace a saved resource.
+        if (!old?.file || !(await readFile(out)).equals(await readFile(tmp))) return undefined;
+      }
       if (!joined) {
         const files: string[] = [];
         for (const [i, p] of parts.entries()) {
@@ -328,11 +332,11 @@ export class Library {
         await this.ffmpeg.concatMp3(files, tmp, tags, `${tmp}.txt`);
       }
       // The old file's other segments get their own files again before it goes.
-      if (old?.file) {
+      if (old?.file && !joinOnly) {
         const keep = old.profile !== profile || !joined;
         await this.tts.release(old.file, keep, joined ? new Set(parts.map((p) => `${p.provider}/${p.key}`)) : undefined);
       }
-      await this.moveInto(tmp, out);
+      if (!joinOnly) await this.moveInto(tmp, out);
     } finally {
       await rm(tmp, { force: true });
       await rm(`${tmp}.txt`, { force: true });

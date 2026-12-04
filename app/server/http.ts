@@ -11,7 +11,7 @@ import { GEMINI_VOICES } from "../../src/speech/GeminiSpeechEngine";
 import { listFishVoices } from "../../src/speech/FishSpeechEngine";
 import { segmentKey, type TimelineSegment } from "../../src/speech/PageSpeechEngine";
 import { mergeProgress, type SavedProgress } from "../../src/reader/ProgressStore";
-import type { AppInfo, BookVoices, ChapterSegments, DownloadResult, GenerateResult, PageProvider, ServerSettingsUpdate, TimelineResult } from "../shared/api";
+import type { AppInfo, BookVoices, ChapterSegments, DownloadResult, GenerateResult, GenerationMode, PageProvider, ServerSettingsUpdate, TimelineResult } from "../shared/api";
 import type { Db } from "./db";
 import type { Config, Settings } from "./config";
 import type { SiteClient } from "./site/client";
@@ -326,11 +326,12 @@ export function createApp(d: AppDeps): Hono {
     const book = d.books.get(c.req.param("id"));
     if (!book) return c.json({ error: "书籍不存在" }, 404);
     if (!d.tts.profile()) return c.json({ error: "请先在设置中配置 Gemini 或 Fish Audio 密钥", code: "config" }, 400);
-    const body = await c.req.json<ChapterPick & { partial?: boolean; mode?: "missing" | "current" }>().catch(() => ({}) as Record<string, never>);
+    const body = await c.req.json<ChapterPick & { partial?: boolean; mode?: GenerationMode }>().catch(() => ({}) as Record<string, never>);
+    const mode = body.mode === "current" ? "current" : "missing";
     const pick = pickChapters(book, body);
     const profile = d.tts.profile()!;
     const profileId = d.tts.profileId(profile);
-    const ready = new Set(d.library.chapterAudio(book.id).filter((r) => d.library.available(r) && (body.mode !== "current" || r.profile === profileId)).map((r) => r.chapter_id));
+    const ready = new Set(d.library.chapterAudio(book.id).filter((r) => d.library.available(r) && (mode !== "current" || r.profile === profileId)).map((r) => r.chapter_id));
     const cached = d.source.cachedChapters(book.id);
     let queued = 0;
     const incomplete: { chapterId: string; title: string }[] = [];
@@ -343,7 +344,7 @@ export function createApp(d: AppDeps): Hono {
           incomplete.push({ chapterId: ch.id, title: ch.title });
           continue;
         }
-        d.jobs.enqueueChapter(book.id, ch.id, ch.title, "manual", partial);
+        d.jobs.enqueueChapter(book.id, ch.id, ch.title, "manual", partial, mode);
         queued++;
       }
     });
