@@ -23,7 +23,7 @@ afterEach(() => {
 });
 
 it("loads only the public TTS header enum, without credentials or application data", async () => {
-  const request = vi.fn().mockResolvedValue(Response.json(spec(["s3-pro-free", "s3-pro-free", 3, null, "", "s4-future"])));
+  const request = vi.fn().mockResolvedValue(Response.json(spec(["s3-pro-free", "s3-pro-free", 3, null, "", "bad_model", " spaced ", "s4-future"])));
   vi.stubGlobal("fetch", request);
   expect(await listFishModels()).toEqual(["s3-pro-free", "s4-future"]);
   expect(request).toHaveBeenCalledExactlyOnceWith(SPEC, {

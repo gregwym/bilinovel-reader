@@ -20,7 +20,7 @@ export async function listFishModels(): Promise<string[]> {
     const schema = object(model) && model.schema;
     const values = object(schema) && schema.enum;
     if (!Array.isArray(values)) throw new Error("Fish 模型列表格式已变更");
-    const models = [...new Set(values.filter((v: unknown): v is string => typeof v === "string" && !!v.trim()))];
+    const models = [...new Set(values.filter((v: unknown): v is string => typeof v === "string" && /^[a-z0-9.-]+$/.test(v)))];
     if (!models.length) throw new Error("Fish 模型列表为空");
     return models;
   } finally {

@@ -22,7 +22,6 @@ import {
   FISH_VOICE_ID,
   describeFishError,
   fishBackend,
-  listFishVoices,
   type FishConfig,
 } from "../../src/speech/FishSpeechEngine";
 import { bodyText, httpRequest, type HttpRequest, type HttpResponse } from "../../src/utils/http";
@@ -159,16 +158,13 @@ export class Tts {
     return `${PROVIDER_LABEL[p.provider]} · ${name}`;
   }
 
-  /** Looks up Fish Audio voice names (the account's and popular ones, then `ids` one by one). */
+  /** Looks up only the stored Fish Audio voice IDs, without loading a voice catalogue. */
   loadFishNames(ids: string[]): Promise<void> {
     const key = this.settings.key("fish");
     if (!key) return Promise.resolve();
     const missing = () => ids.filter((id) => FISH_VOICE_ID.test(id) && !this.fishNames.get(id));
     this.fishNamesLoading ??= (async () => {
       this.fishNamesAt = Date.now();
-      for (const v of await listFishVoices(key, this.request).catch(() => [])) {
-        if (v.shortName) this.fishNames.set(v.shortName, v.label.replace(/^我的：/, ""));
-      }
       for (const id of missing()) {
         this.fishNames.set(id, "");
         try {
