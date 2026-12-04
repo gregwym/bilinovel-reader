@@ -25,7 +25,6 @@ import {
   listFishVoices,
   type FishConfig,
 } from "../../src/speech/FishSpeechEngine";
-import { DEFAULT_SETTINGS, sanitizeSettings, type Settings as ReaderSettings } from "../../src/reader/ProgressStore";
 import { bodyText, httpRequest, type HttpRequest, type HttpResponse } from "../../src/utils/http";
 import { sleep } from "../../src/utils/async";
 import type { PageProvider, VoiceProfile } from "../shared/api";
@@ -72,8 +71,7 @@ export const BLOCKING_CODES = new Set(["config", "auth", "billing", "forbidden",
 
 /**
  * Speech generation on the server. The keys are the server's; the voice is
- * the reader's (its synced settings), so the reader and the background
- * generator produce, and share, the same segments.
+ * the system generation configuration. Jobs capture it when queued.
  */
 export class Tts {
   readonly backends: { [P in PageProvider]: PageBackend<Configs[P]> };
@@ -103,28 +101,23 @@ export class Tts {
     this.backends = { gemini: geminiBackend, fish: fishBackend(decode) };
   }
 
-  readerSettings(): ReaderSettings {
-    const saved = this.db.getJson<Partial<ReaderSettings>>(READER_SETTINGS_KEY) ?? {};
-    return sanitizeSettings({ ...DEFAULT_SETTINGS, ...saved });
+  /** The system generation configuration; playback never consults it. */
+  profile(): VoiceProfile {
+    const s = this.settings.get().tts;
+    return s.provider === "gemini"
+      ? { provider: s.provider, model: s.geminiModel, voice: s.geminiVoice, style: s.geminiStyle.trim() }
+      : { provider: s.provider, model: s.fishModel, voice: s.fishVoice };
   }
 
-  /**
-   * The voice used for generated audiobooks: the reader's AI voice engine
-   * when one is selected, else the first service with a key.
-   */
-  profile(): VoiceProfile | undefined {
-    const s = this.readerSettings();
-    const chosen = s.ttsEngine === "gemini" || s.ttsEngine === "fish" ? s.ttsEngine : undefined;
-    const provider = chosen ?? PROVIDERS.slice().reverse().find((p) => this.settings.key(p));
-    if (!provider) return undefined;
-    return provider === "gemini"
-      ? { provider, model: s.geminiModel, voice: s.geminiVoice, style: s.geminiStyle.trim() }
-      : { provider, model: s.fishModel, voice: s.fishVoice };
-  }
-
-  /** Identifies audio made with a profile; chapters with another id are out of date. */
+  /** Fixed generation provenance, also used to identify a stored version. */
   profileId(p: VoiceProfile): string {
     return `${p.provider}|${(this.backends[p.provider] as PageBackend<Configs[PageProvider]>).cacheKey(this.config(p.provider, p))}`;
+  }
+
+  captureProfile(): string {
+    const profile = this.profile();
+    if (profile.provider === "gemini") this.rememberStyle(profile.style ?? "");
+    return this.profileId(profile);
   }
 
   /** The voice of a profile id (see profileId); the style is undefined when no longer known. */
@@ -134,7 +127,7 @@ export class Tts {
     if (provider === "fish" && styleHash === undefined) return { id, provider, model, voice: voice ?? "" };
     if (provider !== "gemini" || !voice || styleHash === undefined) return undefined;
     const known = { ...this.db.getJson<Record<string, string>>(STYLES_KEY), [hash("")]: "" };
-    const current = this.readerSettings().geminiStyle.trim();
+    const current = this.settings.get().tts.geminiStyle.trim();
     known[hash(current)] = current;
     return { id, provider, model, voice, style: known[styleHash] };
   }
@@ -196,7 +189,7 @@ export class Tts {
   }
 
   config<P extends PageProvider>(provider: P, voice: VoiceRequest = {}): Configs[P] {
-    const s = this.readerSettings();
+    const s = this.settings.get().tts;
     const key = this.settings.key(provider) ?? "";
     const cfg =
       provider === "gemini"

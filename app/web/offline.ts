@@ -1,10 +1,10 @@
 import type { PageContent } from "../../src/adapters/types";
-import type { ChapterSegments } from "../shared/api";
+import type { ChapterAudioManifest } from "../shared/api";
 import { formatBytes, toast } from "./ui";
 
 /**
  * Chapters saved on this device for reading and listening without the
- * server: their pages, illustrations and the current voice's segments go
+ * server: their pages, illustrations and complete chapter recordings go
  * into a cache that the service worker (public/sw.js) answers from when the
  * server can't be reached. The reader asks for the same URLs either way.
  */
@@ -17,9 +17,8 @@ const MAX_PAGES = 60;
 
 export interface SavedChapter {
   bytes: number;
-  /** Segments saved / segments of the chapter (in the voice current when saved). */
-  segments: number;
-  total: number;
+  /** Profile IDs of full recordings saved on this device. Old entries contain text only. */
+  recordings?: Record<string, number>;
   at: number;
 }
 
@@ -57,9 +56,9 @@ export function savedBooks(): Index {
 async function keep(cache: Cache, path: string): Promise<{ res: Response; bytes: number }> {
   const res = await fetch(path, { credentials: "same-origin" });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  const body = await res.clone().blob();
+  const bytes = Number(res.headers.get("Content-Length")) || (await res.clone().blob()).size;
   await cache.put(path, res.clone());
-  return { res, bytes: body.size };
+  return { res, bytes };
 }
 
 /** What the reader needs besides chapters: app info, the catalog, the book and the shelf (for the pages around it). */
@@ -71,16 +70,13 @@ async function saveBook(cache: Cache, bookId: string): Promise<void> {
   );
 }
 
-/**
- * Saves a chapter: every page (fetched from the site by the server if it
- * hasn't been yet), its illustrations, and the segments of the current voice
- * that are generated. Returns what was saved.
- */
+/** Saves library text, illustrations and the selected complete chapter file. */
 export async function saveChapter(
   bookId: string,
   chapterId: string,
   withBook = true,
   step: (fraction: number) => void = () => undefined,
+  version?: string,
 ): Promise<SavedChapter> {
   const cache = await caches.open(CACHE);
   void navigator.storage?.persist?.().catch(() => false);
@@ -99,25 +95,41 @@ export async function saveChapter(
     step(Math.min(0.4, 0.15 * (page + 1)));
   }
   step(0.4);
-  let segments = 0;
-  let total = 0;
-  const list = await fetch(`/api/books/${bookId}/chapters/${chapterId}/segments`, { credentials: "same-origin" })
-    .then((r) => (r.ok ? (r.json() as Promise<ChapterSegments>) : undefined))
-    .catch(() => undefined);
-  if (list) {
-    total = list.segments.length;
-    const ready = list.segments.filter((seg) => seg.ready);
-    for (const [i, seg] of ready.entries()) {
-      step(0.4 + (0.6 * i) / ready.length);
-      // The same URL the reader asks for (serverStore in reader.ts).
-      const got = await keep(cache, `/api/segments/${list.provider}/${encodeURIComponent(seg.key)}`).catch(() => undefined);
-      if (!got) continue;
-      bytes += got.bytes;
-      segments++;
-    }
+  const base = `/api/books/${bookId}/chapters/${chapterId}/audio-meta`;
+  const query = version ? `?version=${encodeURIComponent(version)}` : "";
+  const res = await fetch(base + query, { credentials: "same-origin" });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const manifest: ChapterAudioManifest = await res.clone().json();
+  if (version && !manifest.audioUrl && !manifest.silent) throw new Error("本章缺少所选音频版本");
+  const prior = savedChapters(bookId)[chapterId];
+  let recordingBytes = 0;
+  if (manifest.audioUrl && manifest.selectedVersion) {
+    const audio = await fetch(manifest.audioUrl, { credentials: "same-origin" });
+    if (!audio.ok) throw new Error(`HTTP ${audio.status}`);
+    recordingBytes = Number(audio.headers.get("Content-Length")) || manifest.versions.find(v => v.id === manifest.selectedVersion)?.bytes || 0;
+    await cache.put(manifest.audioUrl, audio);
+    const explicit = `${base}?version=${encodeURIComponent(manifest.selectedVersion)}`;
+    const oldManifest: ChapterAudioManifest | undefined = await (await cache.match(explicit))?.json();
+    await cache.put(explicit, res.clone());
+    if (oldManifest?.audioUrl && oldManifest.audioUrl !== manifest.audioUrl) await cache.delete(oldManifest.audioUrl);
   }
-  const saved: SavedChapter = { bytes, segments, total, at: Date.now() };
+  if (!version || manifest.versions.some(v => v.isDefault && v.id === version)) {
+    await cache.put(base, res.clone());
+  } else if (!(await cache.match(base))) {
+    // The reader opens the chapter in default mode first, even if only another version was saved.
+    await keep(cache, base);
+  }
+  // Update the picker in earlier saved manifests without replacing the audio file each one references.
+  const other = [base, ...Object.keys(prior?.recordings ?? {}).map(id => `${base}?version=${encodeURIComponent(id)}`)];
+  for (const key of other) {
+    const cached: ChapterAudioManifest | undefined = await (await cache.match(key))?.json();
+    if (cached) await cache.put(key, new Response(JSON.stringify({ ...cached, versions: manifest.versions }), { headers: { "Content-Type": "application/json" } }));
+  }
   const index = readIndex();
+  const recordings = { ...index[bookId]?.[chapterId]?.recordings };
+  if (manifest.selectedVersion && recordingBytes) recordings[manifest.selectedVersion] = recordingBytes;
+  bytes += Object.values(recordings).reduce((sum, n) => sum + n, 0);
+  const saved: SavedChapter = { bytes, recordings, at: Date.now() };
   index[bookId] = { ...index[bookId], [chapterId]: saved };
   writeIndex(index);
   return saved;
@@ -128,6 +140,7 @@ export interface SaveTask {
   id: number;
   bookId: string;
   bookTitle: string;
+  version?: string;
   chapters: { id: string; title: string }[];
   status: "queued" | "running" | "done" | "cancelled";
   /** Chapters finished (saved or failed). */
@@ -170,11 +183,12 @@ export function savingState(bookId: string, chapterId: string): { queued: true }
 }
 
 /** Queues chapters to save; they are saved one after another, also while other pages are open. */
-export function queueSave(bookId: string, bookTitle: string, chapters: { id: string; title: string }[]): SaveTask {
+export function queueSave(bookId: string, bookTitle: string, chapters: { id: string; title: string }[], version?: string): SaveTask {
   const task: SaveTask = {
     id: nextId++,
     bookId,
     bookTitle,
+    version,
     chapters,
     status: "queued",
     done: 0,
@@ -220,7 +234,7 @@ async function run(): Promise<void> {
           const saved = await saveChapter(task.bookId, ch.id, false, (f) => {
             task.fraction = f;
             changed();
-          });
+          }, task.version);
           task.bytes += saved.bytes;
         } catch {
           task.failed++;
@@ -262,13 +276,14 @@ export async function removeSaved(bookId?: string, chapterIds?: string[]): Promi
   for (const req of await cache.keys()) {
     const url = new URL(req.url);
     const page = url.pathname === "/api/page" && url.searchParams.get("book") === bookId && ids.has(url.searchParams.get("chapter") ?? "");
-    if (page) await cache.delete(req);
+    const chapter = /^\/api\/books\/(\d+)\/chapters\/(\d+)\//.exec(url.pathname);
+    if (page || (chapter?.[1] === bookId && ids.has(chapter[2]))) await cache.delete(req);
   }
-  // Segments and illustrations aren't tied to a chapter by URL: keep the ones another saved chapter uses.
+  // Images may also be referenced by other chapters.
   await prune(cache, index);
 }
 
-/** Deletes segments and illustrations no saved page refers to. */
+/** Deletes images unreferenced by the remaining saved pages. */
 async function prune(cache: Cache, index: Index): Promise<void> {
   const used = new Set<string>();
   const keys = await cache.keys();
@@ -286,28 +301,8 @@ async function prune(cache: Cache, index: Index): Promise<void> {
     const book = /^\/api\/(?:books|catalog)\/(\d+)/.exec(url.pathname)?.[1];
     if (book && !books.has(book)) await cache.delete(req);
   }
-  // Segment keys hash the texts: the segments of the remaining chapters are listed again by the server.
-  if (!books.size) {
-    await caches.delete(CACHE);
-    return;
-  }
-  const keepSegs = new Set<string>();
-  let listed = true;
-  for (const [bookId, chapters] of Object.entries(index)) {
-    for (const chapterId of Object.keys(chapters)) {
-      const list = await fetch(`/api/books/${bookId}/chapters/${chapterId}/segments`, { credentials: "same-origin" })
-        .then((r) => (r.ok ? (r.json() as Promise<ChapterSegments>) : undefined))
-        .catch(() => undefined);
-      if (!list) listed = false;
-      for (const seg of list?.segments ?? []) keepSegs.add(`/api/segments/${list!.provider}/${encodeURIComponent(seg.key)}`);
-    }
-  }
-  // Offline (or the server failed): keep the segments rather than delete ones still needed.
-  if (!listed) return;
-  for (const req of keys) {
-    const url = new URL(req.url);
-    if (url.pathname.startsWith("/api/segments/") && !keepSegs.has(url.pathname)) await cache.delete(req);
-  }
+  if (!books.size) await caches.delete(CACHE);
+
 }
 
 /** Space used by this site on the device (all caches and storage), when the browser tells. */

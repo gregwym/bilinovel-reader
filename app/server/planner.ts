@@ -1,4 +1,3 @@
-import { existsSync } from "node:fs";
 import type { Books } from "./books";
 import { linkedChapters } from "./books";
 import type { Jobs } from "./jobs";
@@ -12,7 +11,7 @@ const CATALOG_MAX_AGE = 12 * 3600_000;
 /**
  * Keeps audio ready ahead of the reader: for each followed book, the chapter
  * being read and the next `ahead` chapters are queued when their audio is
- * missing or was made with another voice. A chapter whose cached text is
+ * missing. A chapter whose cached text is
  * incomplete (the site sent only part of it) is left alone: generating it is
  * the user's choice (they are asked first).
  */
@@ -65,19 +64,17 @@ export class Planner {
     if (!book?.follow) return [];
     const profile = this.tts.profile();
     if (!profile) return [];
-    const profileId = this.tts.profileId(profile);
     const chapters = linkedChapters(bookCatalog(book));
     const pos = this.books.progress()[bookId];
     // Not started yet: nothing to follow (generating from chapter 1 is a manual choice).
     const start = pos ? chapters.findIndex((c) => c.chapterId === pos.chapterId) : -1;
     if (start < 0) return [];
     const window = chapters.slice(start, start + 1 + book.ahead);
-    const audio = new Map(this.library.chapterAudio(bookId).map((r) => [r.chapter_id, r]));
+    const audio = new Set(this.library.chapterAudio(bookId).filter((r) => this.library.available(r)).map((r) => r.chapter_id));
     const cached = this.source.cachedChapters(bookId);
     const queued: string[] = [];
     for (const c of window) {
-      const row = audio.get(c.chapterId);
-      const ready = row?.profile === profileId && (!row.file || existsSync(this.library.abs(row.file)));
+      const ready = audio.has(c.chapterId);
       if (ready || cached.get(c.chapterId)?.incomplete) continue;
       this.jobs.enqueueChapter(bookId, c.chapterId, c.title, "follow");
       queued.push(c.chapterId);

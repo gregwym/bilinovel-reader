@@ -26,6 +26,7 @@ async function readPage(html: string): Promise<PageContent> {
   });
   services.jobs.setPaused(true);
   try {
+    await services.source.page("5370", "288458", 0);
     const res = await createApp(services).request("/api/page?book=5370&chapter=288458&page=0");
     const body = await res.json();
     expect(res.status, JSON.stringify(body)).toBe(200);

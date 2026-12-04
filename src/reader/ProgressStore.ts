@@ -140,6 +140,8 @@ export interface Settings {
   theme: Theme;
   fontFamily: FontFamily;
   voiceURI?: string;
+  /** A fixed library audio profile. Omitted to follow each chapter's default recording. */
+  libraryVersion?: string;
   rate: number;
   ttsEngine: TtsEngine;
   azureRegion: string;
@@ -185,7 +187,7 @@ export const FONT_SIZE_RANGE = { min: 14, max: 32 };
 export const LINE_HEIGHT_OPTIONS = [1.5, 1.65, 1.8, 2.0, 2.2];
 
 export class SettingsStore {
-  constructor(private readonly kv: KeyValueStore = new LocalStorageStore()) {}
+  constructor(private readonly kv: KeyValueStore = new LocalStorageStore(), private readonly library = false) {}
 
   async load(): Promise<Settings> {
     try {
@@ -198,7 +200,9 @@ export class SettingsStore {
   }
 
   async save(settings: Settings): Promise<void> {
-    await this.kv.set(SETTINGS_KEY, JSON.stringify(sanitizeSettings(settings)));
+    const safe = sanitizeSettings(settings);
+    const { fontSize, lineHeight, theme, fontFamily, rate, libraryVersion } = safe;
+    await this.kv.set(SETTINGS_KEY, JSON.stringify(this.library ? { fontSize, lineHeight, theme, fontFamily, rate, libraryVersion } : safe));
   }
 }
 
@@ -210,6 +214,7 @@ export function sanitizeSettings(s: Settings): Settings {
     lineHeight: clamp(s.lineHeight, 1.2, 3, DEFAULT_SETTINGS.lineHeight),
     theme: (["system", "light", "dark", "sepia"] as const).includes(s.theme) ? s.theme : "system",
     fontFamily: s.fontFamily === "serif" ? "serif" : "sans",
+    libraryVersion: typeof s.libraryVersion === "string" && s.libraryVersion ? s.libraryVersion : undefined,
     voiceURI: typeof s.voiceURI === "string" ? s.voiceURI : undefined,
     rate: clamp(s.rate, 0.5, 2, DEFAULT_SETTINGS.rate),
     ttsEngine: CLOUD_PROVIDERS.includes(s.ttsEngine as CloudProvider) ? s.ttsEngine : "system",

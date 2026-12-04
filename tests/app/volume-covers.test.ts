@@ -51,7 +51,7 @@ describe("volume covers", () => {
     expect(await answers[0].text()).toBe("book cover");
     // Kept only briefly: the volume's own shows once it is fetched.
     expect(answers[0].headers.get("cache-control")).toBe("private, max-age=600");
-    expect(asked).toHaveLength(1);
+    expect(asked).toHaveLength(0);
   });
 
   it("that failed are left alone for a while", async () => {

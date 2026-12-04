@@ -21,7 +21,11 @@ self.addEventListener("activate", (event) => {
     caches
       .keys()
       .then((keys) => Promise.all(keys.filter((k) => k !== CACHE && k !== OFFLINE).map((k) => caches.delete(k))))
-      .then(() => self.clients.claim()),
+      .then(async () => {
+        const offline = await caches.open(OFFLINE);
+        for (const req of await offline.keys()) if (new URL(req.url).pathname.startsWith("/api/segments/")) await offline.delete(req);
+        return self.clients.claim();
+      }),
   );
 });
 
@@ -66,7 +70,7 @@ async function api(req, url) {
   const network = fetch(req).then((res) => {
     // A reverse proxy in front of a stopped server.
     if (res.status >= 502 && res.status <= 504) return copy.then((hit) => hit ?? res);
-    if (req.method === "GET" && res.ok && (res.headers.get("content-type") ?? "").includes("json")) void refresh(url, res.clone());
+    if (!url.pathname.endsWith("/audio-meta") && res.ok && (res.headers.get("content-type") ?? "").includes("json")) void refresh(url, res.clone());
     return res;
   });
   const fallback = network.catch(() => copy.then((hit) => hit ?? Response.error()));
@@ -75,10 +79,35 @@ async function api(req, url) {
   return Promise.race([fallback, new Promise((resolve) => self.setTimeout(() => resolve(hit), PATIENCE))]);
 }
 
-/** A saved copy, by URL (a segment asked for with POST is the same file). */
+/** Media elements request byte ranges, including Safari's initial two-byte probe. */
+async function rangedAudio(res, range) {
+  if (res.status !== 200) return res;
+  const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+  if (!match || (!match[1] && !match[2])) return res;
+  const file = await res.blob();
+  const start = match[1] ? Number(match[1]) : Math.max(0, file.size - Number(match[2]));
+  const end = match[1] && match[2] ? Math.min(Number(match[2]), file.size - 1) : file.size - 1;
+  if (end < start || start >= file.size) return new Response(null, { status: 416, headers: { "Content-Range": `bytes */${file.size}` } });
+  return new Response(file.slice(start, end + 1), { status: 206, headers: {
+    "Accept-Ranges": "bytes", "Content-Range": `bytes ${start}-${end}/${file.size}`,
+    "Content-Length": String(end - start + 1), "Content-Type": file.type || "audio/mpeg",
+  } });
+}
+
+/** A saved copy, including the requested audio version. */
 async function saved(url) {
   const cache = await caches.open(OFFLINE);
-  return cache.match(url.pathname + url.search);
+  const hit = await cache.match(url.pathname + url.search);
+  if (hit) return hit;
+  // The book page links to /audio; the reader saves the immutable URL from the manifest.
+  if (url.pathname.endsWith("/audio") && !url.searchParams.has("v")) {
+    const version = url.searchParams.get("version");
+    const key = url.pathname.replace(/\/audio$/, "/audio-meta") + (version ? `?version=${encodeURIComponent(version)}` : "");
+    const meta = await cache.match(key);
+    const manifest = meta && await meta.json();
+    if (manifest?.audioUrl) return cache.match(manifest.audioUrl);
+  }
+  return undefined;
 }
 
 /** Keeps a saved copy (book details, the shelf) up to date while online. */
@@ -93,8 +122,12 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(req.url);
   if (url.origin !== location.origin) return;
   if (url.pathname.startsWith("/api/")) {
-    if (req.method === "GET" || (req.method === "POST" && /^\/api\/segments\/[^/]+\/[^/]+$/.test(url.pathname))) {
-      event.respondWith(api(req, url));
+    if (req.method === "GET") {
+      const response = api(req, url);
+      const range = req.headers.get("range");
+      event.respondWith(range && /\/chapters\/[^/]+\/audio$/.test(url.pathname)
+        ? response.then(res => rangedAudio(res, range))
+        : response);
     }
     return;
   }

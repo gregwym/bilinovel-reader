@@ -1,6 +1,5 @@
 import { h } from "../../../src/utils/dom";
-import type { BookDetail, BookVoice, BookVoices, ChapterInfo, DownloadResult, GenerateResult, VolumeInfo } from "../../shared/api";
-import type { Settings } from "../../../src/reader/ProgressStore";
+import type { BookDetail, BookVoices, ChapterInfo, DownloadResult, GenerateResult, VolumeInfo } from "../../shared/api";
 import { api } from "../api";
 import { segmentSheet } from "../segments";
 import { offlineSupported, onSaveChange, queueSave, removeSaved, savedChapters, savingState, type SavedChapter } from "../offline";
@@ -26,7 +25,6 @@ import {
   type Page,
 } from "../ui";
 
-const READER_SETTINGS_KEY = "biliReader.settings";
 const PROVIDER_LABEL: Record<string, string> = { gemini: "Gemini", fish: "Fish Audio" };
 
 /** A book: reading, its chapters' text and audio (downloading, generation and export). */
@@ -36,6 +34,9 @@ export function bookPage({ id }: Record<string, string>, onPreview: () => void):
   el.append(body);
   /** Volumes whose M4B was asked for while being packed (downloaded when ready). */
   const wanted = new Set<number>();
+  let exportVersion = "";
+  let shownExportVersion = "";
+  const versionQuery = () => exportVersion ? `?version=${encodeURIComponent(exportVersion)}` : "";
   /** Volumes the user opened (kept across refreshes). */
   const open = new Set<number>();
   let opened = false;
@@ -81,7 +82,15 @@ export function bookPage({ id }: Record<string, string>, onPreview: () => void):
     swap(body, render(book));
   };
 
-  const load = async (force = false) => show(await api.keep<BookDetail>(`/api/books/${id}`), force);
+  const load = async (force = false) => {
+    const query = versionQuery();
+    const next = await api.keep<BookDetail>(`/api/books/${id}${query}`);
+    if (query === versionQuery()) {
+      const versionChanged = shownExportVersion !== exportVersion;
+      shownExportVersion = exportVersion;
+      show(next, force || versionChanged);
+    }
+  };
   const show = (book: BookDetail, force = false) => {
     const sig = JSON.stringify(book);
     if (sig === last && !force) return;
@@ -90,7 +99,7 @@ export function bookPage({ id }: Record<string, string>, onPreview: () => void):
     // M4B asked for while being packed: saved once it is ready.
     for (const vi of wanted) {
       const v = book.volumes[vi];
-      if (v?.export && !v.export.stale) location.href = `/api/books/${id}/volumes/${vi}/export`;
+      if (v?.export && !v.export.stale) location.href = `/api/books/${id}/volumes/${vi}/export${versionQuery()}`;
       if (!v || (v.export && !v.export.stale) || v.exportJob?.status === "failed") wanted.delete(vi);
     }
     if (force || Date.now() - voicesAt > 15_000) void loadVoices().catch(() => undefined);
@@ -114,6 +123,7 @@ export function bookPage({ id }: Record<string, string>, onPreview: () => void):
       // Chapters the site sent only part of: voiced only when the user says so.
       if (r.incomplete.length && confirm(incompletePrompt(r.incomplete))) {
         const more = await api.post<GenerateResult>(`/api/books/${id}/generate`, {
+          mode: "mode" in payload ? payload.mode : undefined,
           chapters: r.incomplete.map((c) => c.chapterId),
           partial: true,
         });
@@ -143,10 +153,11 @@ export function bookPage({ id }: Record<string, string>, onPreview: () => void):
     sheet = undefined;
   };
 
-  const play = (book: BookDetail, ch: ChapterInfo) => {
+  const play = (book: BookDetail, ch: ChapterInfo, version?: string) => {
     onPreview();
     closePreviews();
-    const audio = h("audio", { controls: true, autoplay: true, preload: "auto", src: `/api/books/${id}/chapters/${ch.chapterId}/audio` });
+    const query = version ? `?version=${encodeURIComponent(version)}` : "";
+    const audio = h("audio", { controls: true, autoplay: true, preload: "auto", src: `/api/books/${id}/chapters/${ch.chapterId}/audio${query}` });
     const close = h("button", { class: "icon-btn", "aria-label": "关闭", onclick: closePlayer }, icon("close"));
     player = h(
       "div",
@@ -254,7 +265,7 @@ export function bookPage({ id }: Record<string, string>, onPreview: () => void):
         h(
           "div",
           { class: "grow" },
-          h("div", { class: "hint" }, "正文和插图存入书库（Markdown，在书的文件夹里）。网站删除本书或服务器数据丢失后，仍可从书库阅读和朗读。读过和生成过语音的章节会自动存入"),
+          h("div", { class: "hint" }, "正文和插图存入书库（Markdown，在书的文件夹里）。网站删除本书或服务器数据丢失后，仍可从书库阅读和朗读。可在此下载尚未保存的章节"),
         ),
       ),
       h("div", { class: "actions" }, nextBtn, allBtn),
@@ -267,12 +278,16 @@ export function bookPage({ id }: Record<string, string>, onPreview: () => void):
     const profile = voiceName
       ? h("a", { class: "badge voice", href: "/settings", "data-link": true, title: voiceName }, voiceName)
       : h("a", { class: "badge muted", href: "/settings", "data-link": true }, "未配置语音");
-    const allBtn = h("button", { class: "btn small" }, "生成全书");
+    const allBtn = h("button", { class: "btn small" }, "补齐全书音频");
     allBtn.addEventListener("click", () => {
-      if (!confirm(`为《${book.title}》全部 ${book.chapters} 章生成语音？`)) return;
+      if (!confirm(`为《${book.title}》缺少完整音频的章节生成语音？`)) return;
       void generate(allBtn, { all: true }, "全书");
     });
-    const nextBtn = h("button", { class: "btn small" }, "从当前起生成 10 章");
+    const another = h("button", { class: "btn small" }, "用当前设置生成另一版");
+    another.addEventListener("click", () => {
+      if (confirm(`为《${book.title}》补齐当前生成设置对应的版本？`)) void generate(another, { all: true, mode: "current" }, "全书");
+    });
+    const nextBtn = h("button", { class: "btn small" }, "从当前起补齐 10 章");
     nextBtn.addEventListener("click", () => {
       const from = book.position?.chapterId ?? firstChapter(book)?.chapterId;
       if (from) void generate(nextBtn, { from, count: 10 }, "这些章节");
@@ -291,7 +306,7 @@ export function bookPage({ id }: Record<string, string>, onPreview: () => void):
       h(
         "div",
         { class: "row" },
-        h("div", { class: "grow" }, h("div", { class: "label" }, "声音"), h("div", { class: "hint" }, "在设置中更改；换声音后旧音频保留，见下方")),
+        h("div", { class: "grow" }, h("div", { class: "label" }, "当前生成设置")),
         profile,
       ),
       voiceRows(),
@@ -314,7 +329,7 @@ export function bookPage({ id }: Record<string, string>, onPreview: () => void):
             stepper(book.ahead, 0, 20, (ahead) => void api.patch(`/api/books/${id}`, { ahead }).catch((e: Error) => toast(e.message))),
           )
         : null,
-      h("div", { class: "actions" }, nextBtn, allBtn),
+      h("div", { class: "actions" }, nextBtn, allBtn, another),
     );
   }
 
@@ -347,76 +362,57 @@ export function bookPage({ id }: Record<string, string>, onPreview: () => void):
           "div",
           { class: "grow" },
           h("div", { class: "label" }, saved.length ? `本机已保存 ${saved.length} 章 · ${formatBytes(bytes)}` : "本机未保存章节"),
-          h("div", { class: "hint" }, "保存原文、插图和当前声音已生成的语音；连不上服务器时照常阅读和朗读。也可在章节的「⋯」或整卷的「下载」菜单里保存。章节的「⋯」按钮上：实心勾＝已存（含全部语音），空心圈＝已存原文、语音不全，圆环＝正在保存。进度也在“任务”页"),
+          h("div", { class: "hint" }, "保存原文、插图和完整章节音频。默认保存各章默认版，也可在章节菜单选择其他版本。"),
         ),
       ),
       h("div", { class: "actions" }, nextBtn, delBtn),
     );
   }
 
-  /** Queues chapters to save on this device (pages not read yet are fetched from the site first). */
-  function saveMany(book: BookDetail, chapters: ChapterInfo[]) {
+  /** Queues saved library resources for offline use. */
+  function saveMany(book: BookDetail, chapters: ChapterInfo[], version?: string) {
     const list = chapters.flatMap((c) => (c.chapterId ? [{ id: c.chapterId, title: c.title }] : []));
     if (!list.length) return;
-    queueSave(id, book.title, list);
+    queueSave(id, book.title, list, version);
     toast(list.length > 1 ? `正在保存 ${list.length} 章到本机，进度见“任务”页` : "正在保存到本机…");
   }
 
-  /** Voices this book has audio in: listen (per chapter), switch to, or delete. */
+  /** Published recordings grouped by profile, with deletion scoped to that profile. */
   function voiceRows(): HTMLElement | null {
-    const list = voices?.voices.filter((v) => v.segments || v.chapterFiles) ?? [];
+    const list = voices?.voices.filter((v) => v.chapterFiles) ?? [];
     if (!list.length) return null;
     return h(
       "div",
       { class: "voices" },
-      h("div", { class: "hint" }, "已有音频的声音（在章节的", icon("list"), "里按声音试听）"),
+      h("div", { class: "hint" }, "已保存的完整音频版本"),
       ...list.map((v) => {
         const facts = [
           v.model,
-          v.segments ? `${v.segments} 段` : "",
-          v.chapters ? `${v.chapters} 章完整` : "",
-          v.partial ? `${v.partial} 章部分` : "",
           v.chapterFiles ? `${v.chapterFiles} 章已合成` : "",
           v.bytes ? formatBytes(v.bytes) : "",
         ].filter(Boolean);
         const del = h("button", { class: "btn small danger", type: "button" }, "删除");
         del.addEventListener("click", () => {
-          const warn = v.current ? "这是当前声音，删除后需要重新生成（会再次请求）。" : "";
-          if (!confirm(`删除本书「${v.label}」的全部音频（${facts.slice(1).join("，")}）？${warn}`)) return;
+          if (!confirm(`删除本书「${v.label}」的全部音频（${facts.slice(1).join("，")}）？`)) return;
           void act(del, async () => {
             const r = await api.del<{ bytes: number }>(`/api/books/${id}/voices/${encodeURIComponent(v.id)}`);
             toast(`已删除 ${formatBytes(r.bytes)}`);
             refresh();
           });
         });
-        const use = !v.current && v.switchable ? h("button", { class: "btn small", type: "button" }, "设为当前") : null;
-        use?.addEventListener("click", () => void act(use, () => switchTo(v)));
         return h(
           "div",
           { class: v.current ? "voice-item current" : "voice-item" },
           h(
             "div",
             { class: "grow" },
-            h("div", { class: "name" }, v.label, v.current ? h("span", { class: "badge ok" }, "当前") : null),
+            h("div", { class: "name" }, v.label, v.current ? h("span", { class: "badge ok" }, "当前生成设置") : null),
             h("div", { class: "hint" }, facts.join(" · ")),
           ),
-          use,
           del,
         );
       }),
     );
-  }
-
-  async function switchTo(v: BookVoice) {
-    const kv = await api.get<{ value: string | null }>(`/api/kv/${READER_SETTINGS_KEY}`);
-    const s = (kv.value ? JSON.parse(kv.value) : {}) as Partial<Settings>;
-    const next: Partial<Settings> =
-      v.provider === "fish"
-        ? { ...s, ttsEngine: "fish", fishModel: v.model, fishVoice: v.voice }
-        : { ...s, ttsEngine: "gemini", geminiModel: v.model, geminiVoice: v.voice, geminiStyle: v.style ?? "" };
-    await api.put(`/api/kv/${READER_SETTINGS_KEY}`, { value: JSON.stringify(next) });
-    toast(`已切换到「${v.label}」；阅读器和后台生成都会使用这个声音`);
-    refresh();
   }
 
   /** How many of a volume's chapters are saved on this device. */
@@ -462,29 +458,53 @@ export function bookPage({ id }: Record<string, string>, onPreview: () => void):
     const exp = v.exportJob;
     const packing = exp && (exp.status === "queued" || exp.status === "running");
     const fresh = v.export && !v.export.stale;
-    const exportUrl = `/api/books/${id}/volumes/${vi}/export`;
-    const dl = h("button", { class: fresh ? "btn small primary" : "btn small", type: "button" }, icon("download"), "下载");
+    const version = exportVersion;
+    const exportUrl = `/api/books/${id}/volumes/${vi}/export${versionQuery()}`;
+    const available = new Map(linked.flatMap(c => (c.versions ?? []).map(v => [v.id, v.label] as const)));
+    if (available.size > 1 || exportVersion) {
+      const picker = h("select", { class: "select", "aria-label": "整卷下载版本" }, h("option", { value: "" }, "下载各章默认版"));
+      for (const [id, label] of available) picker.append(h("option", { value: id }, label));
+      if (exportVersion && !available.has(exportVersion)) picker.append(h("option", { value: exportVersion }, "所选版本（本卷缺少）"));
+      picker.value = exportVersion;
+      picker.addEventListener("change", () => {
+        wanted.clear();
+        exportVersion = picker.value;
+        for (const button of el.querySelectorAll<HTMLButtonElement>("[data-export]")) button.disabled = true;
+        const requested = exportVersion;
+        void load(true).catch((err: Error) => {
+          if (requested !== exportVersion) return;
+          exportVersion = shownExportVersion;
+          if (shown) draw(shown);
+          toast(err.message);
+        });
+      });
+      tools.append(picker);
+    }
+    const missing = linked.filter(c => !c.silent && (exportVersion ? !c.versions?.some(v => v.id === exportVersion) : c.audio !== "done")).length;
+    const dl = h("button", { class: fresh ? "btn small primary" : "btn small", type: "button", "data-export": true, disabled: exportVersion !== shownExportVersion }, icon("download"), "下载");
     menu(dl, () => [
       fresh
         ? { label: "语音（M4B）", hint: formatBytes(v.export!.bytes), href: exportUrl }
         : packing
           ? { label: "语音（M4B）", hint: exp.status === "queued" ? "排队打包中…" : `打包中 ${exp.progress}%`, disabled: true }
-          : done < linked.length || !linked.length
-            ? { label: "语音（M4B）", hint: `还有 ${linked.length - done} 章未生成`, disabled: true }
+          : missing > 0 || !linked.length
+            ? { label: "语音（M4B）", hint: `所选版本缺少 ${missing} 章`, disabled: true }
             : {
                 label: "语音（M4B）",
                 hint: "打包后下载",
                 run: () =>
                   act(dl, async () => {
                     await api.post(exportUrl);
-                    wanted.add(vi);
-                    toast("正在打包整卷语音，完成后自动下载");
+                    if (version === exportVersion) {
+                      wanted.add(vi);
+                      toast("正在打包整卷语音，完成后自动下载");
+                    }
                     refresh();
                   }),
               },
       { label: "原文（TXT）", hint: "整卷", run: () => saveText(dl, `/api/books/${id}/volumes/${vi}/text`) },
       ...(offlineSupported
-        ? [{ label: "保存到本机", hint: `离线阅读 · ${linked.length} 章`, run: () => saveMany(book, linked) }]
+        ? [{ label: "保存到本机", hint: `离线阅读 · ${linked.length} 章`, run: () => saveMany(book, linked, exportVersion || undefined) }]
         : []),
     ]);
     tools.append(dl);
@@ -502,7 +522,7 @@ export function bookPage({ id }: Record<string, string>, onPreview: () => void):
     if (current) sub.push("正在读");
     if (c.audio === "done" && c.silent) sub.push("仅插图，无语音");
     else if (c.duration) sub.push(formatDuration(c.duration));
-    if (c.audio === "stale") sub.push("声音已更换，需重新生成");
+    if (c.versions && c.versions.length > 1) sub.push(`${c.versions.length} 个版本`);
     if ((c.audio === "running" || c.audio === "queued" || c.audio === "failed") && c.message) sub.push(c.message);
     if (c.incomplete || c.text === "partial") sub.push("正文不完整（网站只返回了部分）");
     if (c.text === "queued") sub.push("原文排队下载");
@@ -515,8 +535,8 @@ export function bookPage({ id }: Record<string, string>, onPreview: () => void):
       sub.length ? h("div", { class: "sub" }, sub.join(" · ")) : null,
     );
     const segBtn =
-      (c.audio !== "none" || voices?.chapters.includes(c.chapterId)) && !c.silent
-        ? h("button", { class: "state", type: "button", title: "按段试听（生成一段即可播放）", "aria-label": "语音片段" }, icon("list"))
+      c.audio === "done" && !c.silent
+        ? h("button", { class: "state", type: "button", title: "查看已保存版本的语音片段", "aria-label": "语音片段" }, icon("list"))
         : null;
     segBtn?.addEventListener("click", () => {
       closePreviews();
@@ -526,9 +546,12 @@ export function bookPage({ id }: Record<string, string>, onPreview: () => void):
     const more = moreButton(c.chapterId);
     const audio = c.audio === "done" && !c.silent;
     menu(more, () => [
-      audio
-        ? { label: "下载语音（MP3）", hint: c.duration ? formatDuration(c.duration) : "", href: `/api/books/${id}/chapters/${c.chapterId}/audio?download` }
-        : { label: "下载语音（MP3）", hint: c.silent ? "仅插图" : "尚未生成", disabled: true },
+      ...(audio ? (c.versions ?? []).map(v => ({
+        label: "下载语音（MP3）",
+        hint: v.label + (v.isDefault ? " · 默认" : ""),
+        href: `/api/books/${id}/chapters/${c.chapterId}/audio?download&version=${encodeURIComponent(v.id)}`,
+      })) : [{ label: "下载语音（MP3）", hint: c.silent ? "仅插图" : "尚未生成", disabled: true }]),
+      { label: "用当前设置生成另一版", run: () => generate(null, { chapters: [c.chapterId], mode: "current" }, "本章") },
       { label: "下载原文（TXT）", run: () => saveText(more, `/api/books/${id}/chapters/${c.chapterId}/text`) },
       textItem(c),
       ...(offlineSupported ? offlineItems(book, c).map((it, i) => (i ? it : { ...it, divider: true })) : []),
@@ -561,30 +584,28 @@ export function bookPage({ id }: Record<string, string>, onPreview: () => void):
   /** Delete this chapter's cached text or its audio on the server (never both at once). */
   function cacheItems(c: ChapterInfo): MenuItem[] {
     const chapterId = c.chapterId!;
-    const hasAudio = c.audio === "done" || c.audio === "stale";
     return [
       {
         label: "删除正文缓存",
         hint: c.pages ? `${c.pages} 页${c.incomplete ? " · 不完整" : ""}` : "未缓存",
         disabled: !c.pages,
         run: async () => {
-          if (!confirm(`删除《${c.title}》缓存的正文（${c.pages} 页）？下次阅读或生成时会重新从网站获取；音频不受影响。`)) return;
+          if (!confirm(`删除《${c.title}》缓存的正文（${c.pages} 页）？可在书库重新下载正文。`)) return;
           await api.del(`/api/books/${id}/chapters/${chapterId}/pages`);
           toast("已删除正文缓存");
           refresh();
         },
       },
-      {
+      ...(c.versions ?? []).map(v => ({
         label: "删除本章音频",
-        hint: hasAudio ? (c.bytes ? formatBytes(c.bytes) : c.silent ? "仅插图" : "") : "尚未生成",
-        disabled: !hasAudio,
+        hint: v.label + (v.isDefault ? " · 默认" : ""),
         run: async () => {
-          if (!confirm(`删除《${c.title}》已生成的章节音频？缓存的语音片段保留，重新生成时内容相同的部分不会再次请求。正文缓存不受影响。`)) return;
-          await api.del(`/api/books/${id}/audio?chapter=${encodeURIComponent(chapterId)}`);
-          toast("已删除本章音频");
+          if (!confirm(`删除《${c.title}》的「${v.label}」音频？`)) return;
+          await api.del(`/api/books/${id}/audio?chapter=${encodeURIComponent(chapterId)}&version=${encodeURIComponent(v.id)}`);
+          toast("已删除本章的所选版本");
           refresh();
         },
-      },
+      })),
     ];
   }
 
@@ -594,9 +615,13 @@ export function bookPage({ id }: Record<string, string>, onPreview: () => void):
     const busy = savingState(id, chapterId);
     if (busy) return [{ label: "保存到本机", hint: "fraction" in busy ? `保存中 ${Math.round(busy.fraction * 100)}%` : "排队中", disabled: true }];
     const saved = savedChapters(id)[chapterId];
-    if (!saved) return [{ label: "保存到本机", hint: "离线阅读", run: () => saveMany(book, [c]) }];
+    const items = [
+      { label: saved ? "更新本机内容" : "保存到本机", hint: "本章默认版", run: () => saveMany(book, [c]) },
+      ...(c.versions ?? []).filter(v => !v.isDefault).map(v => ({ label: "保存到本机", hint: v.label, run: () => saveMany(book, [c], v.id) })),
+    ];
+    if (!saved) return items;
     return [
-      { label: "更新本机内容", hint: `${formatBytes(saved.bytes)} · ${offlineAudio(saved)}`, run: () => saveMany(book, [c]) },
+      ...items,
       {
         label: "从本机删除",
         run: async () => {
@@ -624,7 +649,7 @@ export function bookPage({ id }: Record<string, string>, onPreview: () => void):
       btn.append(h("span", { class: "mark queued" }));
       btn.title = "等待保存到本机";
     } else if (saved) {
-      const full = !saved.total || saved.segments >= saved.total;
+      const full = Object.keys(saved.recordings ?? {}).length > 0;
       btn.append(full ? h("span", { class: "mark ok" }, icon("tick")) : h("span", { class: "mark partial" }));
       btn.title = `已存本机（${formatBytes(saved.bytes)}，${offlineAudio(saved)}）`;
     } else {
@@ -645,7 +670,9 @@ export function bookPage({ id }: Record<string, string>, onPreview: () => void):
         }
         btn.append(icon("play"));
         btn.title = "播放";
-        btn.addEventListener("click", () => play(book, c));
+        if (c.versions && c.versions.length > 1) {
+          menu(btn, () => (c.versions ?? []).map(v => ({ label: v.label, hint: v.isDefault ? "本章默认" : "", run: () => play(book, c, v.id) })));
+        } else btn.addEventListener("click", () => play(book, c));
         break;
       case "running": {
         const p = (c.progress ?? 0) / 100;
@@ -662,11 +689,6 @@ export function bookPage({ id }: Record<string, string>, onPreview: () => void):
       case "failed":
         btn.append(icon("alert"));
         btn.title = `${c.message ?? "失败"}（点击重试）`;
-        btn.addEventListener("click", () => void generate(btn, { chapters: [c.chapterId] }, "本章"));
-        break;
-      case "stale":
-        btn.append(icon("stale"));
-        btn.title = "用当前声音重新生成";
         btn.addEventListener("click", () => void generate(btn, { chapters: [c.chapterId] }, "本章"));
         break;
       default:
@@ -776,7 +798,8 @@ function ring(fraction: number): string {
 }
 
 function offlineAudio(saved: SavedChapter): string {
-  return saved.total ? `语音 ${saved.segments}/${saved.total} 段` : "无语音";
+  const count = Object.keys(saved.recordings ?? {}).length;
+  return count ? `${count} 个完整音频版本` : "仅原文";
 }
 
 /** Asks before voicing chapters whose text is incomplete. */

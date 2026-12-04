@@ -19,13 +19,14 @@ import type { SiteSource } from "./site/source";
 import type { Ffmpeg } from "./audio/ffmpeg";
 import { PROVIDERS, READER_SETTINGS_KEY, describeError, type Tts } from "./tts";
 import type { Library } from "./library";
-import { NotImageError, type Images } from "./images";
+import type { Images } from "./images";
 import { savedTexts, type Backup } from "./backup";
 import { bookCatalog, chapterAfter, chapterText, findChapter, safeName, textFileContent, type BookRow } from "./library";
 import { PROGRESS_KEY, type Books } from "./books";
 import { READER_PRIORITY, type Jobs } from "./jobs";
 import type { Planner } from "./planner";
 import { bookVoices } from "./voices";
+import { libraryAudio } from "./library-audio";
 
 export interface AppDeps {
   config: Config;
@@ -242,20 +243,14 @@ export function createApp(d: AppDeps): Hono {
   app.get("/api/books/:id", (c) => {
     const book = d.books.get(c.req.param("id"));
     if (!book) return c.json({ error: "书籍不存在" }, 404);
-    const detail = d.books.detail(book);
-    return c.json({ ...detail, profileLabel: detail.profile ? d.tts.voiceLabel(detail.profile) : undefined });
+    const detail = d.books.detail(book, c.req.query("version"));
+    return c.json({ ...detail, profileLabel: detail.profile ? d.tts.profileId(detail.profile).split("|").filter(Boolean).join(" · ") : undefined });
   });
 
-  app.get("/api/books/:id/voices", async (c) => {
+  app.get("/api/books/:id/voices", (c) => {
     const book = d.books.get(c.req.param("id"));
     if (!book) return c.json({ error: "书籍不存在" }, 404);
-    let result = bookVoices(book, d.tts, d.source, d.library);
-    const fish = result.voices.filter((v) => v.provider === "fish" && v.voice).map((v) => v.voice);
-    if (fish.length) {
-      // Names are looked up once (then cached); don't wait long for them.
-      await Promise.race([d.tts.loadFishNames(fish), new Promise((r) => setTimeout(r, 5000))]);
-      result = bookVoices(book, d.tts, d.source, d.library);
-    }
+    const result = bookVoices(book, d.tts, d.library);
     return c.json({ voices: result.voices, chapters: result.chapters } satisfies BookVoices);
   });
 
@@ -264,12 +259,10 @@ export function createApp(d: AppDeps): Hono {
     const book = d.books.get(c.req.param("id"));
     if (!book) return c.json({ error: "书籍不存在" }, 404);
     const voice = c.req.param("voice");
-    const found = bookVoices(book, d.tts, d.source, d.library).keys.get(voice);
-    const bytes = found ? await d.tts.remove(found.provider, found.keys) : 0;
-    for (const row of d.library.chapterAudio(book.id)) {
-      if (row.profile === voice) await d.library.deleteChapter(book.id, row.chapter_id);
-    }
-    return c.json({ ok: true, segments: found?.keys.length ?? 0, bytes });
+    d.jobs.cancelAudio(book.id, undefined, voice);
+    const rows = d.library.chapterAudio(book.id).filter((r) => r.profile === voice);
+    for (const row of rows) await d.library.deleteChapter(book.id, row.chapter_id, false, voice);
+    return c.json({ ok: true, bytes: rows.reduce((sum, row) => sum + row.bytes, 0) });
   });
 
   app.patch("/api/books/:id", async (c) => {
@@ -311,7 +304,6 @@ export function createApp(d: AppDeps): Hono {
     const vi = Number(c.req.param("vi"));
     if (!book) return c.body(null, 404);
     const own = d.library.volumeCover(book, vi);
-    if (!own && bookCatalog(book)?.volumes[vi]?.cover) void d.library.updateCovers(book.id);
     const file = own ?? d.library.coverFile(book.id);
     // The book's in its place is kept only briefly (its own shows once fetched), not asked
     // for again on every redraw of the book page.
@@ -334,18 +326,18 @@ export function createApp(d: AppDeps): Hono {
     const book = d.books.get(c.req.param("id"));
     if (!book) return c.json({ error: "书籍不存在" }, 404);
     if (!d.tts.profile()) return c.json({ error: "请先在设置中配置 Gemini 或 Fish Audio 密钥", code: "config" }, 400);
-    const body = await c.req.json<ChapterPick & { partial?: boolean }>().catch(() => ({}) as Record<string, never>);
+    const body = await c.req.json<ChapterPick & { partial?: boolean; mode?: "missing" | "current" }>().catch(() => ({}) as Record<string, never>);
     const pick = pickChapters(book, body);
     const profile = d.tts.profile()!;
     const profileId = d.tts.profileId(profile);
-    const ready = new Map(d.library.chapterAudio(book.id).map((r) => [r.chapter_id, r.profile === profileId]));
+    const ready = new Set(d.library.chapterAudio(book.id).filter((r) => d.library.available(r) && (body.mode !== "current" || r.profile === profileId)).map((r) => r.chapter_id));
     const cached = d.source.cachedChapters(book.id);
     let queued = 0;
     const incomplete: { chapterId: string; title: string }[] = [];
     // One transaction: a whole book is one disk sync, not one per chapter.
     d.db.tx(() => {
       for (const ch of pick) {
-        if (ready.get(ch.id)) continue;
+        if (ready.has(ch.id)) continue;
         const partial = !!cached.get(ch.id)?.incomplete;
         if (partial && !body.partial) {
           incomplete.push({ chapterId: ch.id, title: ch.title });
@@ -388,18 +380,25 @@ export function createApp(d: AppDeps): Hono {
   app.delete("/api/books/:id/audio", async (c) => {
     const id = c.req.param("id");
     const chapterId = c.req.query("chapter");
-    if (chapterId) await d.library.deleteChapter(id, chapterId);
-    else {
+    const version = c.req.query("version");
+    d.jobs.cancelAudio(id, chapterId, version);
+    if (chapterId) await d.library.deleteChapter(id, chapterId, false, version);
+    else if (version !== undefined) {
+      for (const row of d.library.chapterAudio(id).filter((r) => r.profile === version)) {
+        await d.library.deleteChapter(id, row.chapter_id, false, version);
+      }
+    } else {
       d.jobs.cancelBook(id);
       await d.library.deleteBookAudio(id);
     }
     return c.json({ ok: true });
   });
 
+  app.get("/api/books/:id/chapters/:chapter/audio-meta", async (c) =>
+    c.json(await libraryAudio(d.library, d.source, d.tts, c.req.param("id"), c.req.param("chapter"), c.req.query("version"))));
+
   app.on(["GET", "HEAD"], "/api/books/:id/chapters/:chapter/audio", (c) => {
-    const row = d.library
-      .chapterAudio(c.req.param("id"))
-      .find((r) => r.chapter_id === c.req.param("chapter"));
+    const row = d.library.audio(c.req.param("id"), c.req.param("chapter"), c.req.query("version"));
     if (!row?.file) return c.body(null, 404);
     const file = d.library.abs(row.file);
     if (!existsSync(file)) return c.body(null, 404);
@@ -448,9 +447,8 @@ export function createApp(d: AppDeps): Hono {
 
   /** Segments of a chapter in the current voice, or another voice (`voice`, a profile id). */
   app.get("/api/books/:id/chapters/:chapter/segments", (c) => {
-    const profile = d.tts.profile();
-    const current = profile ? d.tts.profileId(profile) : "";
-    const voice = c.req.query("voice") || current;
+    const current = d.library.audio(c.req.param("id"), c.req.param("chapter"))?.profile ?? "";
+    const voice = c.req.query("version") || c.req.query("voice") || current;
     const shown = d.tts.parseProfileId(voice);
     if (!shown) return c.json({ error: describeError("gemini", "config"), code: "config" }, 400);
     const { pages, complete } = d.source.cachedChapterPages(c.req.param("id"), c.req.param("chapter"));
@@ -506,8 +504,7 @@ export function createApp(d: AppDeps): Hono {
     const book = d.books.get(c.req.param("id"));
     const chapterId = c.req.param("chapter");
     if (!book) return c.json({ error: "书籍不存在" }, 404);
-    const profile = d.tts.profile();
-    const voice = c.req.query("voice") || (profile ? d.tts.profileId(profile) : "");
+    const voice = c.req.query("version") || c.req.query("voice") || d.library.audio(book.id, chapterId)?.profile || "";
     const shown = d.tts.parseProfileId(voice);
     if (!shown) return c.json({ error: describeError("gemini", "config"), code: "config" }, 400);
     const index = Number(c.req.param("index"));
@@ -529,23 +526,21 @@ export function createApp(d: AppDeps): Hono {
   app.post("/api/books/:id/chapters/:chapter/segments/:index/regenerate", async (c) => {
     const book = d.books.get(c.req.param("id"));
     if (!book) return c.json({ error: "书籍不存在" }, 404);
-    const profile = d.tts.profile();
-    if (!profile) return c.json({ error: describeError("gemini", "config"), code: "config" }, 400);
     const chapterId = c.req.param("chapter");
+    const version = c.req.query("version") || c.req.query("voice") || d.library.audio(book.id, chapterId)?.profile;
+    const profile = version && d.tts.parseProfileId(version);
+    if (!profile || (profile.provider === "gemini" && profile.style === undefined)) return c.json({ error: "找不到原生成配置" }, 400);
     const { pages } = d.source.cachedChapterPages(book.id, chapterId);
-    const texts = d.tts.parts(profile.provider, pages)[Number(c.req.param("index"))];
+    const parts = d.tts.parts(profile.provider, pages);
+    const texts = parts[Number(c.req.param("index"))];
     if (!texts) return c.json({ error: "片段不存在" }, 404);
-    await d.tts.remove(profile.provider, [d.tts.keyIn(d.tts.profileId(profile), texts)]);
-    void d.tts.segment(profile.provider, texts, { priority: READER_PRIORITY }).catch(() => undefined);
-    if (d.library.chapterAudio(book.id).some((r) => r.chapter_id === chapterId)) {
-      await d.library.deleteChapter(book.id, chapterId, true);
-      const title =
-        bookCatalog(book)
-          ?.volumes.flatMap((v) => v.chapters)
-          .find((ch) => ch.chapterId === chapterId)?.title ?? "";
-      // Made before from this text: again from it, even if it is incomplete.
-      d.jobs.enqueueChapter(book.id, chapterId, title, "manual", true);
+    await d.tts.remove(profile.provider, [d.tts.keyIn(profile.id, texts)]);
+    const segments = [];
+    for (const text of parts) {
+      const audio = await d.tts.segment(profile.provider, text, { voice: profile, priority: READER_PRIORITY });
+      segments.push({ provider: profile.provider, key: d.tts.keyIn(profile.id, text), audio });
     }
+    await d.library.assemble(book, chapterId, segments, profile.id);
     return c.json({ ok: true });
   });
 
@@ -554,7 +549,7 @@ export function createApp(d: AppDeps): Hono {
     const vi = Number(c.req.param("vi"));
     const volume = book && bookCatalog(book)?.volumes[vi];
     if (!book || !volume) return c.json({ error: "该卷不存在" }, 404);
-    const id = d.jobs.enqueueExport(book.id, vi, `${volume.title}（导出 M4B）`);
+    const id = d.jobs.enqueueExport(book.id, vi, `${volume.title}（导出 M4B）`, c.req.query("version"));
     return c.json({ job: id });
   });
 
@@ -562,7 +557,7 @@ export function createApp(d: AppDeps): Hono {
     const book = d.books.get(c.req.param("id"));
     const vi = Number(c.req.param("vi"));
     const volume = book && bookCatalog(book)?.volumes[vi];
-    const file = book ? d.library.exportFile(book.id, vi) : "";
+    const file = book ? d.library.exportFile(book.id, vi, c.req.query("version")) : "";
     if (!book || !volume || !existsSync(file)) return c.body(null, 404);
     const name = `${safeName(book.title)} - ${String(vi + 1).padStart(2, "0")} ${safeName(volume.title)}.m4b`;
     return sendFile(c, file, "audio/mp4", { "Content-Disposition": disposition(name) });
@@ -579,7 +574,8 @@ export function createApp(d: AppDeps): Hono {
       return c.json({ error: "参数错误" }, 400);
     }
     try {
-      const content = await d.source.page(book, chapter, page, c.req.query("refresh") === "1");
+      const content = d.source.resourcePage(book, chapter, page);
+      if (!content) return c.json({ error: "本页尚未保存，请返回书籍页下载正文" }, 404);
       // A chapter's last page goes on to the next chapter of the saved catalog: the page's own
       // link is as old as the cached page and misses chapters the site added since.
       const saved = content.nextType === "same-chapter-page" ? undefined : d.books.get(book);
@@ -594,15 +590,7 @@ export function createApp(d: AppDeps): Hono {
     const id = c.req.param("id");
     const book = d.books.get(id);
     const saved = book && bookCatalog(book);
-    if (saved && book.catalog_at && Date.now() - book.catalog_at < 3600_000) return c.json(saved);
-    try {
-      const catalog = await d.source.catalog(id);
-      if (book) d.books.saveCatalog(id, catalog, Date.now());
-      else d.source.reconcileCatalog(catalog);
-      return c.json(catalog);
-    } catch (err) {
-      return saved ? c.json(saved) : errorResponse(c, err);
-    }
+    return saved ? c.json(saved) : c.json({ error: "目录尚未保存，请返回书籍页刷新" }, 404);
   });
 
   /** Illustrations, through the server (the site checks the referrer) and kept on disk. */
@@ -618,12 +606,7 @@ export function createApp(d: AppDeps): Hono {
     const cache = { "Cache-Control": "private, max-age=2592000, immutable" };
     const found = await d.images.find(url.href);
     if (found) return sendFile(c, found.file, found.type, cache);
-    try {
-      const img = await d.images.load(url.href);
-      return c.body(new Uint8Array(img.body), 200, { "Content-Type": img.type, ...cache });
-    } catch (err) {
-      return err instanceof NotImageError ? c.body(null, 502) : errorResponse(c, err);
-    }
+    return c.body(null, 404);
   });
 
   // -------------------------------------------------------------------------
@@ -639,48 +622,6 @@ export function createApp(d: AppDeps): Hono {
       "X-Bounds": JSON.stringify(seg.bounds),
       "Cache-Control": "private, max-age=31536000, immutable",
     });
-  });
-
-  // A stored segment for playing: with its texts, so its paragraph timing can be brought up to date.
-  app.post("/api/segments/:provider/:key", async (c) => {
-    const provider = c.req.param("provider");
-    if (!isProvider(provider)) return c.body(null, 404);
-    const body = await c.req.json<{ texts?: unknown }>().catch(() => ({}) as { texts?: unknown });
-    const texts = Array.isArray(body.texts) && body.texts.every((t) => typeof t === "string") ? (body.texts as string[]) : undefined;
-    const seg = await d.tts.read(provider, c.req.param("key"), texts);
-    if (!seg) return c.body(null, 404);
-    return c.body(new Uint8Array(seg.data), 200, { "Content-Type": seg.mime, "X-Bounds": JSON.stringify(seg.bounds) });
-  });
-
-  app.post("/api/segments/:provider", async (c) => {
-    const provider = c.req.param("provider");
-    if (!isProvider(provider)) return c.body(null, 404);
-    const body = await c.req
-      .json<{ texts?: unknown; voice?: { model?: string; voice?: string; style?: string } }>()
-      .catch(() => ({}) as { texts?: unknown; voice?: undefined });
-    const texts = body.texts;
-    if (!Array.isArray(texts) || !texts.length || !texts.every((t) => typeof t === "string") || texts.join("").length > 20_000) {
-      return c.json({ error: "参数错误" }, 400);
-    }
-    const voice = body.voice ?? {};
-    try {
-      const seg = await d.tts.segment(provider, texts as string[], {
-        voice: {
-          model: typeof voice.model === "string" ? voice.model : undefined,
-          voice: typeof voice.voice === "string" ? voice.voice : undefined,
-          style: typeof voice.style === "string" ? voice.style : undefined,
-        },
-        priority: READER_PRIORITY,
-        align: true,
-      });
-      const data = await d.tts.data(seg);
-      return c.body(new Uint8Array(data), 200, { "Content-Type": seg.mime, "X-Bounds": JSON.stringify(seg.bounds) });
-    } catch (err) {
-      if (err instanceof SpeechEngineError) {
-        return c.json({ error: describeError(provider, err.code), code: err.code }, err.code === "config" ? 400 : 502);
-      }
-      return errorResponse(c, err);
-    }
   });
 
   // A short sample of a voice, for voices without an official one. Generated
@@ -747,19 +688,18 @@ export function createApp(d: AppDeps): Hono {
       const after = JSON.parse(merged) as Record<string, SavedProgress>;
       for (const [bookId, p] of Object.entries(after)) {
         if (before[bookId]?.updatedAt === p.updatedAt || !/^\d+$/.test(bookId)) continue;
-        d.books.ensure(bookId, p.bookTitle);
         d.books.touch(bookId, p.updatedAt);
         d.backup.bookChanged(bookId);
-        d.planner.plan(bookId);
       }
       return c.json({ value: merged });
     }
-    db.setKv(key, value);
-    if (key === READER_SETTINGS_KEY) d.backup.settingsChanged();
-    // The voice may have changed: blocked jobs can try again, and followed books get the new voice.
-    d.jobs.unblock();
-    void d.planner.planAll(false);
-    return c.json({ value });
+    const parsed: unknown = JSON.parse(value);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return c.json({ error: "参数错误" }, 400);
+    const allowed = new Set(["fontSize", "lineHeight", "fontFamily", "theme", "rate", "libraryVersion"]);
+    const reading = JSON.stringify(Object.fromEntries(Object.entries(parsed).filter(([k]) => allowed.has(k))));
+    db.setKv(key, reading);
+    d.backup.settingsChanged();
+    return c.json({ value: reading });
   });
 
   // -------------------------------------------------------------------------
@@ -782,6 +722,7 @@ export function createApp(d: AppDeps): Hono {
   app.put("/api/settings", async (c) => {
     const patch = await c.req.json<ServerSettingsUpdate>().catch(() => ({}));
     const view = d.settings.update(patch);
+    d.backup.settingsChanged();
     return c.json(view);
   });
 

@@ -150,7 +150,11 @@ describe("library server", () => {
     expect(info.profile?.provider).toBe("fish");
   });
 
-  it("serves chapter pages for the reader, fetched once", async () => {
+  it("serves only saved chapter pages to the reader", async () => {
+    const beforeMissing = siteRequests.length;
+    expect((await call("/api/page?book=5369&chapter=180207&page=0")).status).toBe(404);
+    expect(siteRequests.length).toBe(beforeMissing);
+    await services.source.page("5369", "180207", 0);
     const page = await json<{ chapterId: string; paragraphs: unknown[]; nextType: string }>(
       call("/api/page?book=5369&chapter=180207&page=0"),
     );
@@ -192,6 +196,7 @@ describe("library server", () => {
     await services.backup.idle();
     const all = execFileSync("find", [join(dir, "library"), "-type", "f"]).toString().trim().split("\n").sort();
     expect(all.map((f) => f.slice(join(dir, "library").length + 1))).toEqual([
+      ".bili-reader/settings.json",
       "测试作者/测试轻小说/.bili-reader/book.json",
       "测试作者/测试轻小说/.bili-reader/chapters/180204.json",
       "测试作者/测试轻小说/01 第一卷 开始/004 第四章 分页的章节.md",
@@ -289,7 +294,7 @@ describe("library server", () => {
     const profile = services.tts.profileId(services.tts.profile()!);
     const t = Date.now() - 60_000;
     for (const ch of ["180201", "180202"]) {
-      services.db.run("insert into chapter_audio values ('5369', ?, ?, '', 0, null, ?)", ch, profile, t);
+      services.db.run("insert into chapter_audio (book_id, chapter_id, profile, file, bytes, duration, updated_at) values ('5369', ?, ?, '', 0, null, ?)", ch, profile, t);
     }
     services.db.run("update chapter_audio set updated_at = ? where chapter_id = '180204'", t);
     const exported = async () => (await json<BookDetail>(call("/api/books/5369"))).volumes[0].export;
@@ -308,30 +313,26 @@ describe("library server", () => {
     const texts = page.paragraphs.flatMap((_, i) => spokenText(page.paragraphs, i, page.pageIndex, page.chapterTitle) ?? []);
     expect(texts[0].startsWith("第四章 分页的章节")).toBe(true);
     ttsRequests = [];
-    const res = await send("POST", "/api/segments/fish", { texts, voice: { model: "s2.1-pro-free", voice: "" } });
+    const res = await call("/api/books/5369/chapters/180204/audio-meta");
     expect(res.status).toBe(200);
-    expect(JSON.parse(res.headers.get("x-bounds")!)).toHaveLength(texts.length + 1);
+    const meta = await res.json();
+    expect(meta.audioUrl).toContain("/audio?version=");
+    expect(meta.cues.length).toBeGreaterThan(0);
+    expect((await send("POST", "/api/segments/fish", { texts })).status).toBe(404);
     expect(ttsRequests).toHaveLength(0);
   });
 
-  it.skipIf(!hasFfmpeg)("times stored segments again when the reader plays them", async () => {
+  it.skipIf(!hasFfmpeg)("reads stored alignment without changing it during playback", async () => {
     const [texts] = services.tts.parts("fish", services.source.cachedChapterPages("5369", "180204").pages);
     const key = services.tts.key("fish", services.tts.config("fish"), texts);
-    const stale = JSON.stringify(texts.map((_, i) => i / texts.length).concat(1));
-    services.db.run("update segments set bounds = ?, bounds_v = 0 where key = ?", stale, `fish/${key}`);
-    // Without the texts it can't be aligned: served as stored.
-    expect((await call(`/api/segments/fish/${encodeURIComponent(key)}`)).headers.get("x-bounds")).toBe(stale);
-
+    const bounds = JSON.stringify(texts.map((_, i) => i / texts.length).concat(1));
+    services.db.run("update segments set bounds = ?, bounds_v = 0 where key = ?", bounds, `fish/${key}`);
     ttsRequests = [];
-    const res = await send("POST", `/api/segments/fish/${encodeURIComponent(key)}`, { texts });
-    expect(res.status).toBe(200);
-    expect(res.headers.get("x-bounds")).not.toBe(stale);
-    expect(services.tts.stored("fish", key)?.boundsVersion).toBeGreaterThan(0);
+    expect((await call(`/api/segments/fish/${encodeURIComponent(key)}`)).headers.get("x-bounds")).toBe(bounds);
+    expect((await send("POST", `/api/segments/fish/${encodeURIComponent(key)}`, { texts })).status).toBe(404);
+    await call("/api/books/5369/chapters/180204/audio-meta");
+    expect(services.tts.stored("fish", key)?.boundsVersion).toBe(0);
     expect(ttsRequests).toHaveLength(0);
-    // Someone else's texts don't change it.
-    services.db.run("update segments set bounds = ?, bounds_v = 0 where key = ?", stale, `fish/${key}`);
-    const wrong = await send("POST", `/api/segments/fish/${encodeURIComponent(key)}`, { texts: ["别的"] });
-    expect(wrong.headers.get("x-bounds")).toBe(stale);
   });
 
   it.skipIf(!hasFfmpeg)("lists a chapter's segments, each playable once generated", async () => {
@@ -344,7 +345,7 @@ describe("library server", () => {
     expect(audio.headers.get("content-type")).toBe("audio/mpeg");
 
     // A chapter whose pages were never fetched: nothing yet, more to come.
-    const none = await json<ChapterSegments>(call("/api/books/5369/chapters/180206/segments"));
+    const none = await json<ChapterSegments>(call(`/api/books/5369/chapters/180206/segments?voice=${encodeURIComponent(services.tts.profileId(services.tts.profile()))}`));
     expect(none).toMatchObject({ complete: false, segments: [] });
   });
 
@@ -379,29 +380,12 @@ describe("library server", () => {
     const before = await json<BookVoices>(call("/api/books/5369/voices"));
     expect(before.chapters).toEqual(["180204"]);
     expect(before.voices).toHaveLength(1);
-    expect(before.voices[0]).toMatchObject({ provider: "fish", current: true, segments: 3, chapters: 1, partial: 0, chapterFiles: 1 });
-    expect(before.voices[0].label).toBe("Fish Audio · 模型默认声音");
-
-    // One segment in another voice (as the reader would make while listening).
+    expect(before.voices[0]).toMatchObject({ provider: "fish", current: true, chapters: 1, partial: 0, chapterFiles: 1 });
+    // Partial generation cache is not a selectable library version.
     const other = "0123456789abcdef0123456789abcdef";
     const [texts] = services.tts.parts("fish", services.source.cachedChapterPages("5369", "180204").pages);
-    await send("POST", "/api/segments/fish", { texts, voice: { model: "s2.1-pro-free", voice: other } });
-    const after = await json<BookVoices>(call("/api/books/5369/voices"));
-    const old = after.voices.find((v) => !v.current)!;
-    expect(old).toMatchObject({ voice: other, model: "s2.1-pro-free", segments: 1, chapters: 0, partial: 1, switchable: true });
-
-    const segs = await json<ChapterSegments>(call(`/api/books/5369/chapters/180204/segments?voice=${encodeURIComponent(old.id)}`));
-    expect(segs.voice).toBe(old.id);
-    expect(segs.segments.map((s) => s.ready)).toEqual([true, false, false]);
-    expect(segs.voices.map((v) => [v.current, v.ready])).toEqual([
-      [true, 3],
-      [false, 1],
-    ]);
-
-    const del = await json<{ segments: number }>(send("DELETE", `/api/books/5369/voices/${encodeURIComponent(old.id)}`));
-    expect(del.segments).toBe(1);
+    await services.tts.segment("fish", texts, { voice: { model: "s2.1-pro-free", voice: other } });
     expect((await json<BookVoices>(call("/api/books/5369/voices"))).voices).toHaveLength(1);
-    // The current voice's audio is untouched.
     expect((await json<ChapterSegments>(call("/api/books/5369/chapters/180204/segments"))).segments.every((s) => s.ready)).toBe(true);
   });
 
@@ -429,8 +413,8 @@ describe("library server", () => {
     expect(existsSync(join(book, "01 第一卷 开始"))).toBe(false);
     // The chapter's data follows its audio.
     const data = JSON.parse(readFileSync(join(dir, "library", "测试作者", "测试轻小说", ".bili-reader", "chapters", "180204.json"), "utf8")) as ChapterBackup;
-    expect(data.audio?.file).toBe("测试作者/测试轻小说/01-004 第四章 分页的章节.mp3");
-    expect(data.audio?.segments).toHaveLength(3);
+    expect(data.audios?.[0].file).toBe("测试作者/测试轻小说/01-004 第四章 分页的章节.mp3");
+    expect(data.audios?.[0].segments).toHaveLength(3);
   });
 
   it.skipIf(!hasFfmpeg)("keeps each chapter's text in the library as Markdown, with its illustrations", async () => {
@@ -442,7 +426,7 @@ describe("library server", () => {
     expect(md).toContain(page.paragraphs.find((p) => p.text)!.text!.trim());
 
     // A chapter that is only read (no audio) is saved too, with its illustrations next to it.
-    await call("/api/page?book=5369&chapter=180205&page=0");
+    await services.source.chapterPages("5369", "180205");
     const read = file("02-001 插图.md");
     await waitFor(() => existsSync(read));
     await services.backup.idle();
@@ -535,10 +519,14 @@ describe("library server", () => {
 
   it.skipIf(!hasFfmpeg)("follows the reading position", async () => {
     await send("PATCH", "/api/books/5369", { follow: true, ahead: 1 });
+    const beforeProgress = services.jobs.overview().jobs.map((j) => j.id);
     const progress = { "5369": { chapterId: "180205", pageIndex: 0, paragraphIndex: 0, updatedAt: Date.now() } };
     await send("PUT", "/api/kv/biliReader.progress", { value: JSON.stringify(progress) });
+    const immediate = await json<JobsOverview>(call("/api/jobs"));
+    expect(immediate.jobs.map((j) => j.id)).toEqual(beforeProgress);
+    services.planner.plan("5369");
     const jobs = await json<JobsOverview>(call("/api/jobs"));
-    const targets = jobs.jobs.filter((j) => j.reason === "follow" && j.status !== "cancelled").map((j) => j.target);
+    const targets = jobs.jobs.filter((j) => j.reason === "follow" && ["queued", "running"].includes(j.status)).map((j) => j.target);
     expect(targets.sort()).toEqual(["180205", "180206"]);
   });
 

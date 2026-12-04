@@ -110,12 +110,13 @@ export class Jobs {
   // -------------------------------------------------------------------------
   // Queue
 
-  private active(bookId: string, kind: JobKind, target: string): JobRow | undefined {
+  private active(bookId: string, kind: JobKind, target: string, profile = ""): JobRow | undefined {
     return this.db.get<JobRow>(
-      "select * from jobs where book_id = ? and kind = ? and target = ? and status in ('queued', 'running')",
+      "select * from jobs where book_id = ? and kind = ? and target = ? and profile = ? and status in ('queued', 'running')",
       bookId,
       kind,
       target,
+      profile,
     );
   }
 
@@ -123,8 +124,8 @@ export class Jobs {
    * Queues a chapter (no-op when one is already queued; a manual request raises its priority).
    * `partial`: the user confirmed voicing it even when the site sends only part of its text.
    */
-  enqueueChapter(bookId: string, chapterId: string, title: string, reason: JobReason, partial = false): number {
-    const existing = this.active(bookId, "chapter", chapterId);
+  enqueueChapter(bookId: string, chapterId: string, title: string, reason: JobReason, partial = false, profile = this.tts.captureProfile()): number {
+    const existing = this.active(bookId, "chapter", chapterId, profile);
     if (existing) {
       if (PRIORITY[reason] > existing.priority) {
         this.db.run("update jobs set priority = ?, reason = ? where id = ?", PRIORITY[reason], reason, existing.id);
@@ -132,7 +133,7 @@ export class Jobs {
       if (partial && !existing.partial) this.db.run("update jobs set partial = 1 where id = ?", existing.id);
       return existing.id;
     }
-    const id = this.insert("chapter", bookId, chapterId, title, reason, partial);
+    const id = this.insert("chapter", bookId, chapterId, title, reason, partial, profile);
     this.kick();
     return id;
   }
@@ -151,10 +152,10 @@ export class Jobs {
     return id;
   }
 
-  enqueueExport(bookId: string, volumeIndex: number, title: string): number {
-    const existing = this.active(bookId, "export", String(volumeIndex));
+  enqueueExport(bookId: string, volumeIndex: number, title: string, version = ""): number {
+    const existing = this.active(bookId, "export", String(volumeIndex), version);
     if (existing) return existing.id;
-    const id = this.insert("export", bookId, String(volumeIndex), title, "manual");
+    const id = this.insert("export", bookId, String(volumeIndex), title, "manual", false, version);
     this.kick();
     return id;
   }
@@ -164,12 +165,8 @@ export class Jobs {
     const book = this.library.book(bookId);
     const profile = this.tts.profile();
     if (!book || !profile) return;
-    const profileId = this.tts.profileId(profile);
-    const audio = new Map(this.library.chapterAudio(bookId).map((r) => [r.chapter_id, r]));
-    const ready = (id: string) => {
-      const row = audio.get(id);
-      return row?.profile === profileId && (!row.file || existsSync(this.library.abs(row.file)));
-    };
+    const audio = new Set(this.library.chapterAudio(bookId).filter((r) => this.library.available(r)).map((r) => r.chapter_id));
+    const ready = (id: string) => audio.has(id);
     const recoveredIds = new Set(recovered.map((c) => c.chapterId));
     // Never on its own for a chapter known to be incomplete (see Planner.plan).
     const cached = this.source.cachedChapters(bookId);
@@ -184,9 +181,8 @@ export class Jobs {
     }
   }
 
-  private insert(kind: JobKind, bookId: string, target: string, title: string, reason: JobReason, partial = false): number {
+  private insert(kind: JobKind, bookId: string, target: string, title: string, reason: JobReason, partial = false, profile = ""): number {
     const t = this.now();
-    const profile = this.tts.profile();
     return this.db.run(
       `insert into jobs (kind, book_id, target, title, profile, reason, priority, status, partial, created_at, updated_at)
        values (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`,
@@ -194,7 +190,7 @@ export class Jobs {
       bookId,
       target,
       title,
-      profile ? this.tts.profileId(profile) : "",
+      profile,
       reason,
       PRIORITY[reason],
       partial ? 1 : 0,
@@ -221,6 +217,12 @@ export class Jobs {
     this.db.tx(() => {
       for (const r of rows) if (!keep.has(r.target)) this.cancel(r.id);
     });
+  }
+
+  cancelAudio(bookId: string, chapterId?: string, version?: string): void {
+    for (const job of this.db.all<JobRow>("select * from jobs where book_id = ? and kind = 'chapter' and status in ('queued', 'running')", bookId)) {
+      if ((chapterId === undefined || job.target === chapterId) && (version === undefined || job.profile === version)) this.cancel(job.id);
+    }
   }
 
   cancelBook(bookId: string): void {
@@ -329,11 +331,11 @@ export class Jobs {
     if (kind === "export") return rows[0];
     if (this.blocked.site) return undefined;
     if (kind === "text") return rows[0];
-    const provider = this.tts.profile()?.provider;
-    if (!provider) return undefined;
-    const block = this.blocked[provider];
-    if (block && (block.retryAt ?? Infinity) > this.now()) return undefined;
-    return rows[0];
+    return rows.find((job) => {
+      const provider = this.tts.parseProfileId(job.profile)?.provider;
+      const block = provider && this.blocked[provider];
+      return !block || (block.retryAt ?? Infinity) <= this.now();
+    });
   }
 
   private async tick(): Promise<void> {
@@ -380,7 +382,7 @@ export class Jobs {
       if (this.db.get<{ status: string }>("select status from jobs where id = ?", job.id)?.status === "running") {
         this.update(job.id, { status: "done", progress: 1 });
         // A speech service that was down is back.
-        const provider = this.tts.profile()?.provider;
+        const provider = this.tts.parseProfileId(job.profile)?.provider;
         if (job.kind === "chapter" && provider && this.blocked[provider]?.retryAt) delete this.blocked[provider];
       }
     } catch (err) {
@@ -410,7 +412,7 @@ export class Jobs {
   /** Decides what a failure means: wait for the user, wait for a quota, retry later or give up. */
   private failed(job: JobRow, err: unknown): void {
     const attempts = job.attempts + 1;
-    const provider = this.tts.profile()?.provider;
+    const provider = this.tts.parseProfileId(job.profile)?.provider;
     if (err instanceof SpeechEngineError && provider) {
       const message = describeError(provider, err.code);
       if (BLOCKING_CODES.has(err.code)) {
@@ -456,15 +458,12 @@ export class Jobs {
   private async runChapter(job: JobRow): Promise<void> {
     const book = this.library.book(job.book_id);
     if (!book) throw new Error("书籍已删除");
-    const profile = this.tts.profile();
-    if (!profile) throw new SpeechEngineError("config");
-    const profileId = this.tts.profileId(profile);
-    const existing = this.db.get<ChapterAudioRow>(
-      "select * from chapter_audio where book_id = ? and chapter_id = ?",
-      book.id,
-      job.target,
-    );
-    if (existing?.profile === profileId && (!existing.file || existsSync(this.library.abs(existing.file)))) return;
+    const profile = this.tts.parseProfileId(job.profile);
+    if (!profile || (profile.provider === "gemini" && profile.style === undefined)) {
+      throw new Error("任务的生成配置已无法还原，请取消后重新提交");
+    }
+    const profileId = job.profile;
+    if (this.library.audio(book.id, job.target, profileId)) return;
 
     this.update(job.id, { message: "获取正文…" });
     const pages = await this.source.chapterPages(book.id, job.target, (n) =>
@@ -486,15 +485,16 @@ export class Jobs {
     let done = 0;
     for (const [i, texts] of parts.entries()) {
       this.checkCancelled(job.id);
-      if (this.paused && !this.tts.stored(profile.provider, this.tts.key(profile.provider, this.tts.config(profile.provider), texts))) {
+      if (this.paused && !this.tts.stored(profile.provider, this.tts.key(profile.provider, this.tts.config(profile.provider, profile), texts))) {
         throw new Paused();
       }
       this.update(job.id, { message: `生成语音 ${i + 1}/${parts.length}` });
       const seg = await this.tts.segment(profile.provider, texts, {
+        voice: profile,
         priority: job.priority,
         onStatus: (msg) => this.update(job.id, { message: msg }),
       });
-      segments.push({ provider: profile.provider, key: this.tts.key(profile.provider, this.tts.config(profile.provider), texts), audio: seg });
+      segments.push({ provider: profile.provider, key: this.tts.key(profile.provider, this.tts.config(profile.provider, profile), texts), audio: seg });
       done += texts.join("").length;
       this.update(job.id, { progress: (done / total) * 0.95 });
     }
@@ -549,7 +549,7 @@ export class Jobs {
     let done = 0;
     for (const row of rows) {
       if (this.stopped || this.running.size) break;
-      const seen = `${row.book_id}/${row.chapter_id}/${row.updated_at}`;
+      const seen = `${row.book_id}/${row.chapter_id}/${row.profile}/${row.updated_at}`;
       if (this.compactSeen.has(seen)) continue;
       this.compactSeen.add(seen);
       if (await this.compactChapter(row).catch(() => false)) done++;
@@ -562,7 +562,7 @@ export class Jobs {
   private async compactChapter(row: ChapterAudioRow): Promise<boolean> {
     const book = this.library.book(row.book_id);
     const voice = this.tts.parseProfileId(row.profile);
-    if (!book || !voice || this.library.chapterPath(book, row.chapter_id) !== row.file || !existsSync(this.library.abs(row.file))) return false;
+    if (!book || !voice || !existsSync(this.library.abs(row.file))) return false;
     const { pages, complete } = this.source.cachedChapterPages(book.id, row.chapter_id);
     if (!complete) return false;
     const segments: ChapterPart[] = [];
@@ -586,12 +586,11 @@ export class Jobs {
     const vi = Number(job.target);
     const volume = bookCatalog(book)?.volumes[vi];
     if (!volume) throw new Error("该卷不在目录中");
-    const rows = new Map(this.library.chapterAudio(book.id).map((r) => [r.chapter_id, r]));
     const parts: { title: string; file: string; duration: number }[] = [];
     const missing: string[] = [];
     for (const c of volume.chapters) {
       if (!c.chapterId) continue;
-      const row = rows.get(c.chapterId);
+      const row = this.library.audio(book.id, c.chapterId, job.profile || undefined);
       if (row && !row.file) continue;
       if (!row || !existsSync(this.library.abs(row.file))) {
         missing.push(c.title);
@@ -608,7 +607,7 @@ export class Jobs {
       t += p.duration;
       return mark;
     });
-    const out = this.library.exportFile(book.id, vi);
+    const out = this.library.exportFile(book.id, vi, job.profile || undefined);
     const tmp = `${out}.tmp.m4b`;
     await mkdir(dirname(out), { recursive: true });
     this.update(job.id, { message: `编码 ${parts.length} 章…`, progress: 0.1 });

@@ -81,15 +81,20 @@ export interface ChapterBackup {
   incomplete?: boolean;
   pages: { fetchedAt: number; page: PageContent }[];
   images: { url: string; file: string; type: string }[];
-  audio?: {
-    /** Relative to the library; empty for a chapter with nothing to read aloud. */
-    file: string;
-    profile: string;
-    bytes: number;
-    duration: number | null;
-    updatedAt: number;
-    segments: SegmentBackup[];
-  };
+  /** Old single-version backups are still readable. New writes use audios only. */
+  audio?: AudioBackup;
+  audios?: AudioBackup[];
+}
+
+export interface AudioBackup {
+  /** Relative to the library; empty for a chapter with nothing to read aloud. */
+  file: string;
+  profile: string;
+  bytes: number;
+  duration: number | null;
+  updatedAt: number;
+  segments: SegmentBackup[];
+  isDefault?: boolean;
 }
 
 interface BackupRow {
@@ -246,7 +251,9 @@ export class Backup {
       const v = this.db.getKv(key);
       if (v !== undefined) values[key] = v;
     }
-    const template = this.db.getJson<{ storageTemplate?: string }>(SERVER_SETTINGS_KEY)?.storageTemplate;
+    const server = this.db.getJson<{ storageTemplate?: string; tts?: import("../shared/api").GenerationSettings }>(SERVER_SETTINGS_KEY);
+    const template = server?.storageTemplate;
+    if (server?.tts) values.tts = JSON.stringify(server.tts);
     if (template) values.storageTemplate = template;
     if (!Object.keys(values).length) return false;
     const json = JSON.stringify({ format: FORMAT, values });
@@ -264,9 +271,11 @@ export class Backup {
         if (typeof saved.values[key] === "string" && this.db.getKv(key) === undefined) this.db.setKv(key, saved.values[key]);
       }
       const server = this.db.getJson<Record<string, unknown>>(SERVER_SETTINGS_KEY) ?? {};
+      if (typeof saved.values.tts === "string" && server.tts === undefined) server.tts = JSON.parse(saved.values.tts);
       if (typeof saved.values.storageTemplate === "string" && server.storageTemplate === undefined) {
-        this.db.setJson(SERVER_SETTINGS_KEY, { ...server, storageTemplate: saved.values.storageTemplate });
+        server.storageTemplate = saved.values.storageTemplate;
       }
+      this.db.setJson(SERVER_SETTINGS_KEY, server);
     } catch {
       // None saved yet.
     }
@@ -371,6 +380,10 @@ export class Backup {
         .all<{ page_index: number; fetched_at: number }>("select page_index, fetched_at from pages where book_id = ? and chapter_id = ?", bookId, chapterId)
         .map((r) => [r.page_index, r.fetched_at]),
     );
+    if (fetched.size < pages.length) {
+      const saved = this.readChapter(jsonFile);
+      for (const p of saved?.pages ?? []) if (!fetched.has(p.page.pageIndex)) fetched.set(p.page.pageIndex, p.fetchedAt);
+    }
     if (!cached.complete || !pages.length) {
       // Not cached (any more): what the library has is written again, e.g. at a new place.
       const saved = this.readChapter(jsonFile);
@@ -397,7 +410,7 @@ export class Backup {
       ...(incomplete ? { incomplete } : {}),
       pages: pages.map((page) => ({ fetchedAt: fetched.get(page.pageIndex) ?? 0, page })),
       images: images.saved.map(({ url, file, type }) => ({ url, file, type })),
-      audio: this.audio(bookId, chapterId),
+      audios: this.db.all<ChapterAudioRow>("select * from chapter_audio where book_id = ? and chapter_id = ? order by is_default desc, profile", bookId, chapterId).map((r) => this.audio(r)),
     };
     const json = JSON.stringify(data);
     const hash = sha1(json);
@@ -476,9 +489,7 @@ export class Backup {
     return { saved, missing, written: written || old.size !== saved.length };
   }
 
-  private audio(bookId: string, chapterId: string): ChapterBackup["audio"] {
-    const row = this.db.get<ChapterAudioRow>("select * from chapter_audio where book_id = ? and chapter_id = ?", bookId, chapterId);
-    if (!row) return undefined;
+  private audio(row: ChapterAudioRow): AudioBackup {
     const segments = row.file
       ? this.db
           .all<{ key: string; start: number; bytes: number; mime: string; bounds: string; bounds_v: number; chars: number; created_at: number }>(
@@ -496,7 +507,7 @@ export class Backup {
             createdAt: s.created_at,
           }))
       : [];
-    return { file: row.file, profile: row.profile, bytes: row.bytes, duration: row.duration, updatedAt: row.updated_at, segments };
+    return { file: row.file, profile: row.profile, bytes: row.bytes, duration: row.duration, updatedAt: row.updated_at, isDefault: !!row.is_default, segments };
   }
 
   /**
@@ -650,33 +661,30 @@ export class Backup {
         c.incomplete ? 1 : 0,
         Date.now(),
       );
-      const a = c.audio;
-      const has = this.db.get("select 1 from chapter_audio where book_id = ? and chapter_id = ?", c.bookId, c.chapterId);
-      if (!a || has || (a.file && !existsSync(this.abs(a.file)))) return;
-      this.db.run(
-        "insert into chapter_audio (book_id, chapter_id, profile, file, bytes, duration, updated_at) values (?, ?, ?, ?, ?, ?, ?)",
-        c.bookId,
-        c.chapterId,
-        a.profile,
-        a.file,
-        a.bytes,
-        a.duration,
-        a.updatedAt,
-      );
-      for (const s of a.segments) {
+      for (const a of c.audios ?? (c.audio ? [c.audio] : [])) {
+        const has = this.db.get("select 1 from chapter_audio where book_id = ? and chapter_id = ? and profile = ?", c.bookId, c.chapterId, a.profile);
+        if (has || (a.file && !existsSync(this.abs(a.file)))) continue;
+        const defaultTaken = this.db.get("select 1 from chapter_audio where book_id = ? and chapter_id = ? and is_default = 1", c.bookId, c.chapterId);
         this.db.run(
-          `insert into segments (key, file, mime, bytes, bounds, bounds_v, chars, created_at, start) values (?, ?, ?, ?, ?, ?, ?, ?, ?)
-           on conflict (key) do nothing`,
-          s.key,
-          a.file,
-          s.mime,
-          s.bytes,
-          JSON.stringify(s.bounds),
-          s.boundsVersion,
-          s.chars,
-          s.createdAt,
-          s.start,
+          "insert into chapter_audio (book_id, chapter_id, profile, file, bytes, duration, updated_at, is_default) values (?, ?, ?, ?, ?, ?, ?, ?)",
+          c.bookId, c.chapterId, a.profile, a.file, a.bytes, a.duration, a.updatedAt,
+          (a.isDefault ?? true) && !defaultTaken ? 1 : 0,
         );
+        for (const s of a.segments) {
+          this.db.run(
+            `insert into segments (key, file, mime, bytes, bounds, bounds_v, chars, created_at, start) values (?, ?, ?, ?, ?, ?, ?, ?, ?)
+             on conflict (key) do nothing`,
+            s.key,
+            a.file,
+            s.mime,
+            s.bytes,
+            JSON.stringify(s.bounds),
+            s.boundsVersion,
+            s.chars,
+            s.createdAt,
+            s.start,
+          );
+        }
       }
     });
   }
