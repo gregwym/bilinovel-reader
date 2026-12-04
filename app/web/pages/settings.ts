@@ -1,10 +1,10 @@
 import { h } from "../../../src/utils/dom";
 import { GEMINI_PRESET_MODELS, GEMINI_VOICES } from "../../../src/speech/GeminiSpeechEngine";
-import { FISH_MODELS } from "../../../src/speech/FishSpeechEngine";
 import type { AzureVoice } from "../../../src/speech/AzureSpeechEngine";
 import { bookTemplate } from "../../shared/template";
 import type { AppInfo, GenerationSettings, LibraryStats, PageProbe, PageProvider, RescanResult, ServerSettings, ServerSettingsUpdate, SiteFailure } from "../../shared/api";
 import { api } from "../api";
+import { fishVoiceId, listFishModels } from "../fish";
 import { offlineSupported, removeSaved, savedBooks, usage } from "../offline";
 import { act, formatBytes, stepper, toast, topbar, type Page } from "../ui";
 
@@ -66,9 +66,17 @@ export function settingsPage(): Page {
     const missingKey = h("div", { class: "banner", style: "margin-top:12px" }, "还没有设置这个服务的密钥（见下方）");
     const readFields = () => {
       for (const key of ["fishVoice", "fishModel", "geminiVoice", "geminiModel", "geminiStyle"] as const) {
-        const input = fields.querySelector<HTMLInputElement>(`[name=${key}]`);
-        if (input) draft[key] = input.value.trim();
+        const input = fields.querySelector<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(`[name=${key}]`);
+        if (!input) continue;
+        const value = key === "fishVoice" ? fishVoiceId(input.value) : input.value.trim();
+        if (value === null) {
+          input.setCustomValidity("请输入 32 位十六进制声音 ID 或 Fish Audio 声音详情页链接。");
+          input.reportValidity();
+          return false;
+        }
+        draft[key] = value;
       }
+      return true;
     };
     const draw = () => {
       seg.replaceChildren(
@@ -79,7 +87,7 @@ export function settingsPage(): Page {
               type: "button",
               class: p === current ? "on" : "",
               onclick: () => {
-                readFields();
+                if (p === current || !readFields()) return;
                 current = p;
                 draw();
               },
@@ -95,7 +103,7 @@ export function settingsPage(): Page {
     const save = h("button", { class: "btn primary" }, "保存生成设置");
     save.addEventListener("click", () =>
       void act(save, async () => {
-        readFields();
+        if (!readFields()) return;
         await saveServer({ tts: { ...draft, provider: current } }, "已保存，新提交的任务将使用此设置");
         reload();
       }),
@@ -123,36 +131,31 @@ export function settingsPage(): Page {
     return el;
   }
 
-  /** A voice list with a preview button (the service's own sample when it has one). */
-  function voiceSelect(name: string, value: string, provider: PageProvider, preset: AzureVoice[], empty?: string): HTMLElement {
+  /** Gemini voices with the existing sample playback control. */
+  function geminiVoiceSelect(value: string): HTMLElement {
     const build = (voices: AzureVoice[], current: string) => {
-      const opts: [string, string][] = [
-        ...(empty !== undefined && !voices.some((v) => v.shortName === "") ? [["", empty] as [string, string]] : []),
-        ...voices.map((v) => [v.shortName, v.label] as [string, string]),
-      ];
-      const el = select(name, current, opts);
+      const el = select("geminiVoice", current, voices.map(v => [v.shortName, v.label]));
       for (const v of voices) {
         const opt = [...el.options].find((o) => o.value === v.shortName);
         if (opt && v.sample) opt.dataset.sample = v.sample;
       }
       return el;
     };
-    let el = build(preset, value);
+    let el = build(GEMINI_VOICES, value);
     const listen = h("button", { class: "btn small", type: "button", title: "试听这个声音" }, "试听");
     const wrap = h("div", { class: "voice-field" }, el, listen);
     listen.addEventListener("click", () => {
       const opt = el.selectedOptions[0];
       const form = wrap.closest("section") ?? document;
       const field = (n: string) => form.querySelector<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(`[name=${n}]`)?.value ?? "";
-      const params = new URLSearchParams({ voice: el.value, model: field(`${provider}Model`) });
-      if (provider === "gemini") params.set("style", field("geminiStyle"));
+      const params = new URLSearchParams({ voice: el.value, model: field("geminiModel"), style: field("geminiStyle") });
       // An official sample when the service has one; otherwise a short line,
       // generated once and then kept in the segment cache.
-      const src = opt?.dataset.sample ?? `/api/voices/${provider}/preview?${params}`;
+      const src = opt?.dataset.sample ?? `/api/voices/gemini/preview?${params}`;
       previewVoice(src, listen);
     });
     void api
-      .get<AzureVoice[]>(`/api/voices/${provider}`)
+      .get<AzureVoice[]>("/api/voices/gemini")
       .then((voices) => {
         if (!voices.length) return;
         const next = build(voices, el.value);
@@ -166,7 +169,7 @@ export function settingsPage(): Page {
   function geminiFields(s: GenerationSettings): HTMLElement[] {
     return [
       h("label", { class: "field" }, h("span", {}, "模型"), select("geminiModel", s.geminiModel, GEMINI_PRESET_MODELS.map((m) => [m, m]))),
-      h("label", { class: "field" }, h("span", {}, "声音"), voiceSelect("geminiVoice", s.geminiVoice, "gemini", GEMINI_VOICES)),
+      h("label", { class: "field" }, h("span", {}, "声音"), geminiVoiceSelect(s.geminiVoice)),
       h(
         "label",
         { class: "field" },
@@ -177,20 +180,26 @@ export function settingsPage(): Page {
   }
 
   function fishFields(s: GenerationSettings): HTMLElement[] {
-    const custom = h("input", { class: "input", placeholder: "或粘贴 fish.audio/m/… 声音 ID" });
-    const voice = voiceSelect("fishVoice", s.fishVoice, "fish", [], "模型默认声音");
-    custom.addEventListener("change", () => {
-      const id = /[0-9a-f]{32}/.exec(custom.value)?.[0];
-      if (!id) return toast("无法识别的声音 ID");
-      const sel = custom.parentElement?.parentElement?.querySelector<HTMLSelectElement>("select[name=fishVoice]");
-      if (!sel) return;
-      if (![...sel.options].some((o) => o.value === id)) sel.append(h("option", { value: id }, id));
-      sel.value = id;
+    const model = select("fishModel", s.fishModel, [[s.fishModel, s.fishModel]]);
+    const status = h("small", { class: "hint", role: "status" }, "正在加载官方模型列表…");
+    void listFishModels().then(models => {
+      for (const id of models) if (id !== s.fishModel) model.append(h("option", { value: id }, id));
+      status.hidden = true;
+    }).catch(() => {
+      status.textContent = "官方模型列表加载失败，已保留当前模型。";
     });
+
+    const voice = h("input", {
+      class: "input", name: "fishVoice", value: s.fishVoice, placeholder: "留空使用模型默认声音",
+      autocomplete: "off", autocapitalize: "none", spellcheck: "false", "aria-describedby": "fish-voice-help",
+    });
+    voice.addEventListener("input", () => voice.setCustomValidity(""));
     return [
-      h("label", { class: "field" }, h("span", {}, "模型"), select("fishModel", s.fishModel, FISH_MODELS)),
-      h("label", { class: "field" }, h("span", {}, "声音"), voice),
-      h("label", { class: "field" }, h("span", {}, "自定义声音"), custom),
+      h("label", { class: "field" }, h("span", {}, "模型"), model, status),
+      h("label", { class: "field" }, h("span", {}, "声音 ID 或链接"), voice),
+      h("p", { class: "hint", id: "fish-voice-help" }, "前往 ",
+        h("a", { href: "https://fish.audio/", target: "_blank", rel: "noopener noreferrer", style: "text-decoration:underline" }, "Fish Audio"),
+        " 挑选或创建声音，打开声音详情页，复制 32 位声音 ID 或页面链接。"),
     ];
   }
 
