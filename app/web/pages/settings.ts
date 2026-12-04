@@ -191,12 +191,36 @@ export function settingsPage(): Page {
 
     const voice = h("input", {
       class: "input", name: "fishVoice", value: s.fishVoice, placeholder: "留空使用模型默认声音",
-      autocomplete: "off", autocapitalize: "none", spellcheck: "false", "aria-describedby": "fish-voice-help",
+      autocomplete: "off", autocapitalize: "none", spellcheck: "false",
+      "aria-labelledby": "fish-voice-label", "aria-describedby": "fish-voice-name fish-voice-help",
     });
-    voice.addEventListener("input", () => voice.setCustomValidity(""));
+    const name = h("small", { class: "hint", role: "status", id: "fish-voice-name", style: "overflow-wrap:anywhere" });
+    let currentId: string | null | undefined;
+    async function showName() {
+      const id = fishVoiceId(voice.value);
+      if (id === currentId) return;
+      currentId = id;
+      if (!id) {
+        name.textContent = id === "" ? "模型默认声音" : "";
+        return;
+      }
+      const path = `/api/voices/fish/${id}`;
+      type VoiceDetail = { name: string | null };
+      let title = api.cached<VoiceDetail>(path)?.name;
+      if (!title) {
+        name.textContent = "正在获取声音名称…";
+        title = (await api.keep<VoiceDetail>(path).catch(() => undefined))?.name;
+      }
+      if (currentId === id) name.textContent = title ? `声音：${title}` : "未能获取声音名称，仍可保存此 ID。";
+    }
+    voice.addEventListener("input", () => {
+      voice.setCustomValidity("");
+      void showName();
+    });
+    void showName();
     return [
       h("label", { class: "field" }, h("span", {}, "模型"), model, status),
-      h("label", { class: "field" }, h("span", {}, "声音 ID 或链接"), voice),
+      h("label", { class: "field" }, h("span", { id: "fish-voice-label" }, "声音 ID 或链接"), voice, name),
       h("p", { class: "hint", id: "fish-voice-help" }, "前往 ",
         h("a", { href: "https://fish.audio/", target: "_blank", rel: "noopener noreferrer", style: "text-decoration:underline" }, "Fish Audio"),
         " 挑选或创建声音，打开声音详情页，复制 32 位声音 ID 或页面链接。"),
