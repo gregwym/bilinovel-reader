@@ -8,7 +8,7 @@ export async function listFishModels(): Promise<string[]> {
   const timeout = setTimeout(() => controller.abort(), 10_000);
   try {
     const response = await fetch(SPEC_URL, {
-      credentials: "omit", referrerPolicy: "no-referrer", signal: controller.signal,
+      credentials: "omit", referrerPolicy: "no-referrer", redirect: "error", signal: controller.signal,
     });
     if (!response.ok) throw new Error("无法加载 Fish 模型列表");
     const spec: unknown = await response.json();

@@ -27,7 +27,7 @@ it("loads only the public TTS header enum, without credentials or application da
   vi.stubGlobal("fetch", request);
   expect(await listFishModels()).toEqual(["s3-pro-free", "s4-future"]);
   expect(request).toHaveBeenCalledExactlyOnceWith(SPEC, {
-    credentials: "omit", referrerPolicy: "no-referrer", signal: expect.any(AbortSignal),
+    credentials: "omit", referrerPolicy: "no-referrer", redirect: "error", signal: expect.any(AbortSignal),
   });
 });
 
@@ -111,13 +111,13 @@ it("keeps the saved model while adding new official choices, saves a link as its
   expect(page.requests.filter(p => p.startsWith("https:")).every(p => p === SPEC)).toBe(true);
 });
 
-it("leaves the current model editable while the official list is pending or fails", async () => {
+it.each(["offline", "redirect rejected"])("keeps the current model editable when loading fails: %s", async reason => {
   let rejectRequest: (reason: Error) => void = () => undefined;
   const pending = new Promise<Response>((_resolve, reject) => { rejectRequest = reject; });
   const page = await openSettings(() => pending);
   expect(page.model().value).toBe("s2.1-pro-free");
   expect(page.el.textContent).toContain("正在加载官方模型列表");
-  rejectRequest(new Error("offline"));
+  rejectRequest(new Error(reason));
   await vi.waitFor(() => expect(page.el.textContent).toContain("官方模型列表加载失败，已保留当前模型"));
   page.button("保存生成设置").click();
   await vi.waitFor(() => expect(page.writes[0]?.tts?.fishModel).toBe("s2.1-pro-free"));
