@@ -188,6 +188,11 @@ export class SiteSource {
     return row ? (JSON.parse(row.data) as PageContent) : undefined;
   }
 
+  /** Read saved resources only, including the library copy after its database cache was cleared. */
+  resourcePage(bookId: string, chapterId: string, pageIndex: number): PageContent | undefined {
+    return this.cachedPage(bookId, chapterId, pageIndex) ?? this.backup?.(bookId, chapterId, pageIndex)?.page;
+  }
+
   /** A chapter page: from the database, or fetched and stored. */
   page(bookId: string, chapterId: string, pageIndex: number, refresh = false, background = false): Promise<PageContent> {
     const cached = refresh ? undefined : this.cachedPage(bookId, chapterId, pageIndex);
@@ -291,7 +296,7 @@ export class SiteSource {
   cachedChapterPages(bookId: string, chapterId: string): { pages: PageContent[]; complete: boolean } {
     const pages: PageContent[] = [];
     for (let i = 0; i < 100; i++) {
-      const page = this.cachedPage(bookId, chapterId, i);
+      const page = this.resourcePage(bookId, chapterId, i);
       if (!page) return { pages, complete: false };
       pages.push(page);
       if (page.nextType !== "same-chapter-page" || !page.nextUrl) break;

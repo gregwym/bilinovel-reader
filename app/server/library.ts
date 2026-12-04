@@ -3,7 +3,7 @@ import { copyFile, mkdir, open, readFile, readdir, rename, rm, rmdir, stat, writ
 import { existsSync } from "node:fs";
 import { dirname, join, sep } from "node:path";
 import type { Catalog, PageContent } from "../../src/adapters/types";
-import type { LibraryStats, RescanResult } from "../shared/api";
+import type { ChapterAudioVersion, LibraryStats, RescanResult } from "../shared/api";
 import type { Db } from "./db";
 import type { Settings } from "./config";
 import type { Ffmpeg, Tags } from "./audio/ffmpeg";
@@ -63,6 +63,7 @@ export interface ChapterAudioRow {
   bytes: number;
   duration: number | null;
   updated_at: number;
+  is_default: number;
 }
 
 /** Where a chapter sits in the catalog. */
@@ -191,6 +192,32 @@ export class Library {
     return base && `${base}.mp3`;
   }
 
+  versionPath(book: BookRow, chapterId: string, profile: string, isDefault: boolean, template?: string): string | undefined {
+    const base = this.chapterPath(book, chapterId, template);
+    if (!base || isDefault) return base;
+    const label = profile.split("|").filter(Boolean).join("-");
+    const digest = createHash("sha1").update(profile).digest("hex").slice(0, 10);
+    return `${base.slice(0, -4)} - ${safeName(label).slice(0, 56)}-${digest}.mp3`;
+  }
+
+  available(row: ChapterAudioRow): boolean {
+    return !row.file || existsSync(this.abs(row.file));
+  }
+
+  audio(bookId: string, chapterId: string, version?: string): ChapterAudioRow | undefined {
+    const row = version === undefined
+      ? this.db.get<ChapterAudioRow>("select * from chapter_audio where book_id = ? and chapter_id = ? and is_default = 1", bookId, chapterId)
+      : this.db.get<ChapterAudioRow>("select * from chapter_audio where book_id = ? and chapter_id = ? and profile = ?", bookId, chapterId, version);
+    return row && this.available(row) ? row : undefined;
+  }
+
+  versions(bookId: string, chapterId: string): ChapterAudioVersion[] {
+    return this.chapterAudio(bookId).filter((r) => r.chapter_id === chapterId && this.available(r)).map((r) => ({
+      id: r.profile, label: r.profile.split("|").filter(Boolean).join(" · "),
+      isDefault: !!r.is_default, bytes: r.bytes, duration: r.duration ?? undefined,
+    }));
+  }
+
   /** After a chapter's audio file is made, moved or deleted. */
   onChange(fn: (bookId: string, chapterId: string) => void): void {
     this.listeners.push(fn);
@@ -245,8 +272,8 @@ export class Library {
     return join(this.dataDir, "covers", `${bookId}.jpg`);
   }
 
-  exportFile(bookId: string, volumeIndex: number): string {
-    return join(this.dataDir, "exports", bookId, `${volumeIndex}.m4b`);
+  exportFile(bookId: string, volumeIndex: number, version?: string): string {
+    return join(this.dataDir, "exports", bookId, `${volumeIndex}${version ? "-" + createHash("sha1").update(version).digest("hex").slice(0, 12) : ""}.m4b`);
   }
 
   tmpFile(name: string): string {
@@ -265,7 +292,11 @@ export class Library {
    * (undefined) when that isn't possible.
    */
   async assemble(book: BookRow, chapterId: string, parts: ChapterPart[], profile: string, joinOnly = false): Promise<ChapterAudioRow | undefined> {
-    const rel = this.chapterPath(book, chapterId);
+    const old = this.db.get<ChapterAudioRow>(
+      "select * from chapter_audio where book_id = ? and chapter_id = ? and profile = ?", book.id, chapterId, profile,
+    );
+    const isDefault = old?.is_default ?? (this.chapterAudio(book.id).some((r) => r.chapter_id === chapterId) ? 0 : 1);
+    const rel = old?.file || this.versionPath(book, chapterId, profile, !!isDefault);
     const place = findChapter(bookCatalog(book), chapterId);
     if (!rel || !place) throw new Error(`Chapter ${chapterId} is not in the catalog`);
     const out = this.abs(rel);
@@ -280,15 +311,14 @@ export class Library {
       disc: String(place.volumeIndex + 1),
       genre: "Audiobook",
     };
-    const old = this.db.get<ChapterAudioRow>(
-      "select * from chapter_audio where book_id = ? and chapter_id = ?",
-      book.id,
-      chapterId,
-    );
     let joined: Awaited<ReturnType<Library["joinFrames"]>>;
     try {
       joined = await this.joinFrames(parts, tags, tmp);
       if (!joined && joinOnly) return undefined;
+      if (joinOnly) {
+        // Compaction may deduplicate identical data, never replace a saved resource.
+        if (!old?.file || !(await readFile(out)).equals(await readFile(tmp))) return undefined;
+      }
       if (!joined) {
         const files: string[] = [];
         for (const [i, p] of parts.entries()) {
@@ -302,11 +332,11 @@ export class Library {
         await this.ffmpeg.concatMp3(files, tmp, tags, `${tmp}.txt`);
       }
       // The old file's other segments get their own files again before it goes.
-      if (old?.file) {
+      if (old?.file && !joinOnly) {
         const keep = old.profile !== profile || !joined;
         await this.tts.release(old.file, keep, joined ? new Set(parts.map((p) => `${p.provider}/${p.key}`)) : undefined);
       }
-      await this.moveInto(tmp, out);
+      if (!joinOnly) await this.moveInto(tmp, out);
     } finally {
       await rm(tmp, { force: true });
       await rm(`${tmp}.txt`, { force: true });
@@ -323,10 +353,11 @@ export class Library {
       bytes: (await stat(out)).size,
       duration: joined ? joined.seconds : ((await this.ffmpeg.duration(out)) ?? null),
       updated_at: Date.now(),
+      is_default: isDefault,
     };
     this.db.run(
-      `insert into chapter_audio (book_id, chapter_id, profile, file, bytes, duration, updated_at) values (?, ?, ?, ?, ?, ?, ?)
-       on conflict (book_id, chapter_id) do update set profile = excluded.profile, file = excluded.file,
+      `insert into chapter_audio (book_id, chapter_id, profile, file, bytes, duration, updated_at, is_default) values (?, ?, ?, ?, ?, ?, ?, ?)
+       on conflict (book_id, chapter_id, profile) do update set file = excluded.file,
        bytes = excluded.bytes, duration = excluded.duration, updated_at = excluded.updated_at`,
       row.book_id,
       row.chapter_id,
@@ -335,6 +366,7 @@ export class Library {
       row.bytes,
       row.duration,
       row.updated_at,
+      row.is_default,
     );
     this.changed(book.id, chapterId);
     return row;
@@ -510,19 +542,16 @@ export class Library {
   }
 
   /** Deletes a chapter file; its segments are kept (in their own files) when `keepSegments`. */
-  async deleteChapter(bookId: string, chapterId: string, keepSegments = false): Promise<void> {
-    const row = this.db.get<ChapterAudioRow>(
-      "select * from chapter_audio where book_id = ? and chapter_id = ?",
-      bookId,
-      chapterId,
-    );
-    if (!row) return;
-    if (row.file) {
-      await this.tts.release(row.file, keepSegments);
-      await this.removeFile(row.file);
+  async deleteChapter(bookId: string, chapterId: string, keepSegments = false, version?: string): Promise<void> {
+    const rows = this.chapterAudio(bookId).filter((r) => r.chapter_id === chapterId && (version === undefined || r.profile === version));
+    for (const row of rows) {
+      if (row.file) {
+        await this.tts.release(row.file, keepSegments);
+        await this.removeFile(row.file);
+      }
+      this.db.run("delete from chapter_audio where book_id = ? and chapter_id = ? and profile = ?", bookId, chapterId, row.profile);
     }
-    this.db.run("delete from chapter_audio where book_id = ? and chapter_id = ?", bookId, chapterId);
-    this.changed(bookId, chapterId);
+    if (rows.length) this.changed(bookId, chapterId);
   }
 
   /** Removes a book's audio (library files and exports). */
@@ -547,19 +576,20 @@ export class Library {
     for (const row of rows) {
       if (!row.file || existsSync(this.abs(row.file))) continue;
       const book = this.book(row.book_id);
-      const expected = book ? this.chapterPath(book, row.chapter_id) : undefined;
+      const expected = book ? this.versionPath(book, row.chapter_id, row.profile, !!row.is_default) : undefined;
       if (expected && expected !== row.file && existsSync(this.abs(expected))) {
         this.db.run(
-          "update chapter_audio set file = ? where book_id = ? and chapter_id = ?",
+          "update chapter_audio set file = ? where book_id = ? and chapter_id = ? and profile = ?",
           expected,
           row.book_id,
           row.chapter_id,
+          row.profile,
         );
         this.tts.moved(row.file, expected);
         result.moved++;
       } else {
         await this.tts.release(row.file, false);
-        this.db.run("delete from chapter_audio where book_id = ? and chapter_id = ?", row.book_id, row.chapter_id);
+        this.db.run("delete from chapter_audio where book_id = ? and chapter_id = ? and profile = ?", row.book_id, row.chapter_id, row.profile);
         result.missing++;
       }
       this.changed(row.book_id, row.chapter_id);
@@ -575,7 +605,7 @@ export class Library {
     const result: RescanResult = { checked: rows.length, missing: 0, moved: 0, texts: 0 };
     for (const row of rows) {
       const book = this.book(row.book_id);
-      const expected = book ? this.chapterPath(book, row.chapter_id) : undefined;
+      const expected = book ? this.versionPath(book, row.chapter_id, row.profile, !!row.is_default) : undefined;
       if (!row.file || !book || !expected || expected === row.file) continue;
       const from = this.abs(row.file);
       if (!existsSync(from)) {
@@ -588,10 +618,11 @@ export class Library {
       await this.placeCover(book, dirname(to), findChapter(bookCatalog(book), row.chapter_id)?.volumeIndex);
       await this.pruneDirs(dirname(from));
       this.db.run(
-        "update chapter_audio set file = ? where book_id = ? and chapter_id = ?",
+        "update chapter_audio set file = ? where book_id = ? and chapter_id = ? and profile = ?",
         expected,
         row.book_id,
         row.chapter_id,
+        row.profile,
       );
       this.tts.moved(row.file, expected);
       result.moved++;
@@ -622,14 +653,11 @@ export class Library {
 
   /** Records a chapter that has nothing to read aloud (only illustrations). */
   markSilent(bookId: string, chapterId: string, profile: string): void {
+    const isDefault = this.audio(bookId, chapterId, profile)?.is_default ?? (this.chapterAudio(bookId).some((r) => r.chapter_id === chapterId) ? 0 : 1);
     this.db.run(
-      `insert into chapter_audio (book_id, chapter_id, profile, file, bytes, duration, updated_at) values (?, ?, ?, '', 0, 0, ?)
-       on conflict (book_id, chapter_id) do update set profile = excluded.profile, file = '', bytes = 0, duration = 0,
-       updated_at = excluded.updated_at`,
-      bookId,
-      chapterId,
-      profile,
-      Date.now(),
+      `insert into chapter_audio (book_id, chapter_id, profile, file, bytes, duration, updated_at, is_default) values (?, ?, ?, '', 0, 0, ?, ?)
+       on conflict (book_id, chapter_id, profile) do update set file = '', bytes = 0, duration = 0, updated_at = excluded.updated_at`,
+      bookId, chapterId, profile, Date.now(), isDefault,
     );
     this.changed(bookId, chapterId);
   }

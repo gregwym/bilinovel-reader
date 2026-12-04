@@ -1,3 +1,5 @@
+import type { AudioCue, ChapterAudioManifest } from "../../app/shared/api";
+import { LibraryAudioEngine } from "../speech/LibraryAudioEngine";
 import {
   FetchError,
   ContentUnavailableError,
@@ -7,7 +9,7 @@ import {
   type PageContent,
   type SiteAdapter,
 } from "../adapters/types";
-import { SpeechPlayer, splitIntoChunks, type PlaybackSource, type PlayerState } from "../speech/SpeechPlayer";
+import { SpeechPlayer, splitIntoChunks, type PlaybackSource, type PlayerState, type PlayerEvents } from "../speech/SpeechPlayer";
 import { spokenText } from "../speech/spoken";
 import { WebSpeechEngine, type SpeechEngine } from "../speech/SpeechEngine";
 import {
@@ -44,19 +46,15 @@ import {
   listFishVoices,
 } from "../speech/FishSpeechEngine";
 import {
-  PageSpeechEngine,
+  type PageSpeechEngine,
   segmentKey,
   splitPage,
   type ChapterTimeline,
-  type PageBackend,
   type PageContext,
   type PageEngineOptions,
-  type SegmentStore,
   type TimelineSegment,
   type TrackPosition,
 } from "../speech/PageSpeechEngine";
-import type { GeminiConfig } from "../speech/GeminiSpeechEngine";
-import type { FishConfig } from "../speech/FishSpeechEngine";
 import { FallbackSpeechEngine } from "../speech/FallbackSpeechEngine";
 import { SpeechEngineError } from "../speech/SpeechEngine";
 import { VoiceManager } from "../speech/VoiceManager";
@@ -78,7 +76,6 @@ import {
   SettingsStore,
   type SavedProgress,
   type Settings,
-  type TtsEngine,
 } from "./ProgressStore";
 
 /** Shown after a page the site sent only the start of. */
@@ -120,12 +117,6 @@ interface CloudSlot {
   sample: string;
 }
 
-/** Configuration of each page engine. */
-export interface PageConfigs {
-  gemini: GeminiConfig;
-  fish: FishConfig;
-}
-
 /**
  * What an app hosting the reader (the NAS library) changes about it. The
  * userscript passes none: it runs over the site's own page.
@@ -138,27 +129,8 @@ export interface ReaderHost {
   onDispose?(): void;
   /** Opens the site's page for the reader page `url`. */
   openOriginal?(url: string): void;
-  /** Speech engines offered (default: all). */
-  engines?: TtsEngine[];
-  /** Services whose keys the host keeps: the reader neither asks for nor stores them. */
-  managedKeys?: CloudProvider[];
-  /** Generates and caches page-engine audio elsewhere (e.g. on a server). */
-  pageEngine?: {
-    backend<P extends PageProvider>(provider: P): PageBackend<PageConfigs[P]>;
-    store(provider: PageProvider): SegmentStore;
-  };
-  /** Voices of a service whose key the host keeps. */
-  listVoices?(provider: CloudProvider): Promise<AzureVoice[]>;
-  /**
-   * A chapter's stored audio as one track (`prefix`: the voice's cache key),
-   * when the host knows the whole chapter even if the reader loaded only part
-   * of it; undefined when not all of it is stored. Default: from the pages loaded.
-   */
-  chapterTimeline?(bookId: string, chapterId: string, provider: PageProvider, prefix: string): Promise<ChapterTimeline | undefined>;
+  libraryAudio?(bookId: string, chapterId: string, version?: string): Promise<ChapterAudioManifest>;
 }
-
-/** Placeholder key for services whose key the host keeps. */
-const MANAGED_KEY = "managed";
 
 const snippetOf = (p: ReaderParagraph): string | undefined => p.text?.slice(0, 24) || undefined;
 
@@ -190,6 +162,7 @@ function describeError(err: unknown): { message: string; detail: string } {
     };
   }
   if (err instanceof FetchError) {
+    if (err.status === 404) return { message: err.message, detail: err.url };
     return { message: "网络请求失败。", detail: `${err.message} · ${err.url}` };
   }
   if (err instanceof ContentUnavailableError && err.partial) {
@@ -218,20 +191,14 @@ function describeError(err: unknown): { message: string; detail: string } {
 export class Reader implements PlaybackSource {
   private readonly buffer = new ChapterBuffer();
   private readonly view: ReaderView;
-  private readonly voices = new VoiceManager();
-  private readonly player: SpeechPlayer;
-  private readonly webEngine: WebSpeechEngine;
-  private readonly cloud: Record<CloudProvider, CloudSlot>;
-  private readonly secrets = new SecretStore();
-  private readonly azureUsage = new AzureUsageMeter();
-  private readonly googleUsage = new GoogleUsageMeter();
-  private readonly geminiUsage = new GeminiUsageMeter();
-  private readonly fishUsage = new FishUsageMeter();
-  /** Engines that generate whole pages ahead, with the size of their local audio cache. */
-  private readonly paged: Record<
-    PageProvider,
-    { engine: Pick<PageSpeechEngine<never>, "clearCache" | "cacheBytes" | "locate" | "maxChunkLength">; cacheBytes: number }
-  >;
+  private readonly voices?: VoiceManager;
+  private readonly player: SpeechPlayer | LibraryAudioEngine;
+  private manifestRequest?: { chapter: string; version?: string; promise: Promise<ChapterAudioManifest>; result?: ChapterAudioManifest };
+  private synchronizedCue?: AudioCue;
+  private readonly localSpeech?: ReturnType<Reader["createLocalSpeech"]>;
+  private get cloud() { return this.localSpeech!.cloud; }
+  private get webEngine() { return this.localSpeech!.webEngine; }
+  private get paged() { return this.localSpeech!.paged; }
   private settings!: Settings;
   /** Whether the lock screen shows the chapter's track (and can seek in it). */
   private trackShown = false;
@@ -267,123 +234,13 @@ export class Reader implements PlaybackSource {
     private readonly version = "dev",
     private readonly host: ReaderHost = {},
   ) {
-    this.webEngine = new WebSpeechEngine(globalThis.speechSynthesis, (uri) => this.voices.resolve(uri));
-    const azure = new AzureSpeechEngine(
-      () => {
-        const key = this.cloud.azure.key;
-        return key ? { key, region: this.settings.azureRegion, voice: this.settings.azureVoice } : undefined;
-      },
-      { onUsage: (chars) => (this.azureUsage.add(chars), this.renderUsage("azure")) },
-    );
-    const google = new GoogleSpeechEngine(
-      () => {
-        const key = this.cloud.google.key;
-        return key ? { key, voice: this.settings.googleVoice } : undefined;
-      },
-      { meter: this.googleUsage, onUsage: () => this.renderUsage("google") },
-    );
-    const geminiConfig = () => {
-      const key = this.cloud.gemini.key;
-      const s = this.settings;
-      return key
-          ? {
-              key,
-              model: s.geminiModel,
-              voice: s.geminiVoice,
-              style: s.geminiStyle.trim(),
-              ahead: s.geminiAhead,
-            }
-          : undefined;
-    };
-    const fishConfig = () => {
-      const key = this.cloud.fish.key;
-      const s = this.settings;
-      return key ? { key, model: s.fishModel, voice: s.fishVoice, ahead: s.fishAhead } : undefined;
-    };
-    const geminiOptions = this.pageEngineOptions("gemini", GEMINI_MAX_CHARS, this.geminiUsage);
-    const fishOptions = this.pageEngineOptions("fish", FISH_MAX_CHARS, this.fishUsage);
-    const hosted = host.pageEngine;
-    const gemini = hosted
-      ? new PageSpeechEngine(hosted.backend("gemini"), geminiConfig, { ...geminiOptions, store: hosted.store("gemini") })
-      : new GeminiSpeechEngine(geminiConfig, geminiOptions);
-    const fish = hosted
-      ? new PageSpeechEngine(hosted.backend("fish"), fishConfig, { ...fishOptions, store: hosted.store("fish") })
-      : new FishSpeechEngine(fishConfig, fishOptions);
-    this.paged = { gemini: { engine: gemini, cacheBytes: 0 }, fish: { engine: fish, cacheBytes: 0 } };
-    this.cloud = {
-      azure: {
-        name: "Azure",
-        secret: AZURE_KEY_SECRET,
-        key: "",
-        engine: azure,
-        withFallback: this.withFallback("azure", azure),
-        describe: describeAzureError,
-        usageText: () => {
-          const used = this.azureUsage.get();
-          const pct = Math.min(100, Math.round((used / AzureUsageMeter.FREE_CHARS) * 100));
-          return `本月约用 ${used.toLocaleString()} / ${AzureUsageMeter.FREE_CHARS.toLocaleString()} 字符（${pct}%，中文按 2 计，以 Azure 后台为准）`;
-        },
-        listVoices: (key) => listAzureChineseVoices({ key, region: this.settings.azureRegion }),
-        sample: "你好，这是 Azure 神经网络语音的试听。轻小说朗读听起来会是这个样子。",
-      },
-      google: {
-        name: "Google",
-        secret: GOOGLE_KEY_SECRET,
-        key: "",
-        engine: google,
-        withFallback: this.withFallback("google", google),
-        describe: describeGoogleError,
-        usageText: () => {
-          const tier = googleTier(this.settings.googleVoice);
-          if (!tier) return "该声音没有免费额度，不会使用";
-          const used = this.googleUsage.get(tier);
-          const free = GOOGLE_FREE_CHARS[tier];
-          const pct = Math.min(100, Math.round((used / free) * 100));
-          return `${googleTierLabel(tier)} 本月约用 ${used.toLocaleString()} / ${free.toLocaleString()} 字符（${pct}%，本机统计；用满即停用、改用系统语音，不会产生费用。以 Google 后台为准）`;
-        },
-        listVoices: (key) => listGoogleChineseVoices(key),
-        sample: "你好，这是 Google 语音的试听。轻小说朗读听起来会是这个样子。",
-      },
-      gemini: {
-        name: "Gemini",
-        secret: GEMINI_KEY_SECRET,
-        key: "",
-        engine: gemini,
-        withFallback: this.withFallback("gemini", gemini),
-        describe: describeGeminiError,
-        usageText: () => {
-          const used = this.geminiUsage.get();
-          const mb = (this.paged.gemini.cacheBytes / 1024 / 1024).toFixed(0);
-          return `今天约 ${used.requests} 次请求、${used.chars.toLocaleString()} 字；本机缓存 ${mb} MB（本机统计。免费层按每日请求数限制，未开结算的项目才免费；以 AI Studio 为准）`;
-        },
-        listVoices: async (key) => {
-          const models = await listGeminiTtsModels(key).catch(() => [] as string[]);
-          this.view.setCloudState("gemini", { models: models.length ? models : GEMINI_PRESET_MODELS });
-          return GEMINI_VOICES;
-        },
-        sample: "你好，这是 Gemini 语音的试听。轻小说朗读听起来会是这个样子。",
-      },
-      fish: {
-        name: "Fish Audio",
-        secret: FISH_KEY_SECRET,
-        key: "",
-        engine: fish,
-        withFallback: this.withFallback("fish", fish),
-        describe: describeFishError,
-        usageText: () => {
-          const used = this.fishUsage.get();
-          const mb = (this.paged.fish.cacheBytes / 1024 / 1024).toFixed(0);
-          const model = FISH_MODELS.find(([id]) => id === this.settings.fishModel)?.[1] ?? this.settings.fishModel;
-          return `今天约 ${used.requests} 次请求、${used.chars.toLocaleString()} 字；本机缓存 ${mb} MB（本机统计。当前模型：${model}；免费模型按“合理使用”不限量，付费模型按字节计费，中文约 3 字节/字；以 Fish Audio 后台为准）`;
-        },
-        listVoices: (key) => listFishVoices(key),
-        sample: "你好，这是 Fish Audio 语音的试听。轻小说朗读听起来会是这个样子。",
-      },
-    };
-    this.player = new SpeechPlayer(this.webEngine, this, {
+    const events: PlayerEvents = {
       onState: (state, message) => {
         this.view.setPlayerState(state, message);
-        if (state === "idle") this.view.setActive(undefined);
+        if (state === "idle") {
+          this.synchronizedCue = undefined;
+          this.view.setActive(undefined);
+        }
         this.setMediaPlaybackState(state);
         this.host.onPlaybackChange?.();
         // The lock screen shows the volume's cover: the catalog says which.
@@ -395,7 +252,31 @@ export class Reader implements PlaybackSource {
         this.view.follow(id);
         this.setCursor(id);
       },
-    });
+    };
+    if (host.libraryAudio) {
+      this.player = new LibraryAudioEngine({
+        cursor: () => this.cursorParagraph(),
+        paragraph: id => this.buffer.get(id),
+        manifest: chapter => {
+          const cached = this.manifestRequest;
+          if (cached?.chapter === chapter && cached.version === this.settings.libraryVersion && cached.result?.audioUrl) return cached.result;
+          return this.loadAudioManifest(chapter);
+        },
+        fixedVersion: () => this.settings.libraryVersion,
+        nextChapter: chapter => this.nextAudioChapter(chapter),
+        onChapter: p => {
+          if (this.cursorParagraph()?.chapterId !== p.chapterId) this.view.follow(p.id);
+          if (p.id !== this.cursorId) this.setCursor(p.id);
+        },
+        onCue: (chapter, cue) => this.followCue(chapter, cue),
+        onTrack: position => this.setTrack(position),
+        onState: (state, message) => events.onState?.(state, message),
+      });
+    } else {
+      this.voices = new VoiceManager();
+      this.localSpeech = this.createLocalSpeech(this.voices);
+      this.player = new SpeechPlayer(this.webEngine, this, events);
+    }
     this.view = new ReaderView(
       {
         onExit: () => this.exit(),
@@ -417,7 +298,8 @@ export class Reader implements PlaybackSource {
           this.updateSettings({ ...this.settings, rate });
           this.player.setRate(rate);
         },
-        onVoice: (uri) => this.player.setVoice(uri),
+        onVoice: (uri) => { if (this.player instanceof SpeechPlayer) this.player.setVoice(uri); },
+        onSeek: seconds => void this.seekTrack(seconds),
         onSettings: (s) => this.updateSettings(s),
         onCloudKey: (provider, key) => void this.setCloudKey(provider, key),
         onCloudTest: (provider) => this.testCloudVoice(provider),
@@ -429,7 +311,7 @@ export class Reader implements PlaybackSource {
         onCloudRetry: (provider) => {
           this.cloud[provider].withFallback.reset();
           this.view.setCloudState(provider, { status: `正在重试 ${this.cloud[provider].name}…`, fallback: false });
-          this.player.restartCurrent();
+          if (this.player instanceof SpeechPlayer) this.player.restartCurrent();
         },
         onCopyDiagnostics: () => this.copyDiagnostics(),
         onOpenOriginal: () => this.openOriginal(),
@@ -462,8 +344,191 @@ export class Reader implements PlaybackSource {
       },
       DEFAULT_SETTINGS,
       version,
-      { engines: host.engines, managedKeys: host.managedKeys, exitLabel: host.exit ? "返回书籍详情" : undefined },
+      { library: !!host.libraryAudio, exitLabel: host.exit ? "返回书籍详情" : undefined },
     );
+  }
+
+  private createLocalSpeech(voices: VoiceManager): {
+    webEngine: WebSpeechEngine;
+    secrets: SecretStore;
+    cloud: Record<CloudProvider, CloudSlot>;
+    paged: Record<PageProvider, { engine: Pick<PageSpeechEngine<never>, "clearCache" | "cacheBytes" | "locate" | "maxChunkLength">; cacheBytes: number }>;
+  } {
+    const azureUsage = new AzureUsageMeter();
+    const googleUsage = new GoogleUsageMeter();
+    const geminiUsage = new GeminiUsageMeter();
+    const fishUsage = new FishUsageMeter();
+    const webEngine = new WebSpeechEngine(globalThis.speechSynthesis, (uri) => voices.resolve(uri));
+    const azure = new AzureSpeechEngine(
+      () => {
+        const key = this.cloud.azure.key;
+        return key ? { key, region: this.settings.azureRegion, voice: this.settings.azureVoice } : undefined;
+      },
+      { onUsage: (chars) => (azureUsage.add(chars), this.renderUsage("azure")) },
+    );
+    const google = new GoogleSpeechEngine(
+      () => {
+        const key = this.cloud.google.key;
+        return key ? { key, voice: this.settings.googleVoice } : undefined;
+      },
+      { meter: googleUsage, onUsage: () => this.renderUsage("google") },
+    );
+    const geminiConfig = () => {
+      const key = this.cloud.gemini.key;
+      const s = this.settings;
+      return key
+          ? {
+              key,
+              model: s.geminiModel,
+              voice: s.geminiVoice,
+              style: s.geminiStyle.trim(),
+              ahead: s.geminiAhead,
+            }
+          : undefined;
+    };
+    const fishConfig = () => {
+      const key = this.cloud.fish.key;
+      const s = this.settings;
+      return key ? { key, model: s.fishModel, voice: s.fishVoice, ahead: s.fishAhead } : undefined;
+    };
+    const geminiOptions = this.pageEngineOptions("gemini", GEMINI_MAX_CHARS, geminiUsage);
+    const fishOptions = this.pageEngineOptions("fish", FISH_MAX_CHARS, fishUsage);
+    const gemini = new GeminiSpeechEngine(geminiConfig, geminiOptions);
+    const fish = new FishSpeechEngine(fishConfig, fishOptions);
+    const paged = { gemini: { engine: gemini, cacheBytes: 0 }, fish: { engine: fish, cacheBytes: 0 } };
+    const cloud: Record<CloudProvider, CloudSlot> = {
+      azure: {
+        name: "Azure",
+        secret: AZURE_KEY_SECRET,
+        key: "",
+        engine: azure,
+        withFallback: this.withFallback(webEngine, "azure", azure),
+        describe: describeAzureError,
+        usageText: () => {
+          const used = azureUsage.get();
+          const pct = Math.min(100, Math.round((used / AzureUsageMeter.FREE_CHARS) * 100));
+          return `本月约用 ${used.toLocaleString()} / ${AzureUsageMeter.FREE_CHARS.toLocaleString()} 字符（${pct}%，中文按 2 计，以 Azure 后台为准）`;
+        },
+        listVoices: (key) => listAzureChineseVoices({ key, region: this.settings.azureRegion }),
+        sample: "你好，这是 Azure 神经网络语音的试听。轻小说朗读听起来会是这个样子。",
+      },
+      google: {
+        name: "Google",
+        secret: GOOGLE_KEY_SECRET,
+        key: "",
+        engine: google,
+        withFallback: this.withFallback(webEngine, "google", google),
+        describe: describeGoogleError,
+        usageText: () => {
+          const tier = googleTier(this.settings.googleVoice);
+          if (!tier) return "该声音没有免费额度，不会使用";
+          const used = googleUsage.get(tier);
+          const free = GOOGLE_FREE_CHARS[tier];
+          const pct = Math.min(100, Math.round((used / free) * 100));
+          return `${googleTierLabel(tier)} 本月约用 ${used.toLocaleString()} / ${free.toLocaleString()} 字符（${pct}%，本机统计；用满即停用、改用系统语音，不会产生费用。以 Google 后台为准）`;
+        },
+        listVoices: (key) => listGoogleChineseVoices(key),
+        sample: "你好，这是 Google 语音的试听。轻小说朗读听起来会是这个样子。",
+      },
+      gemini: {
+        name: "Gemini",
+        secret: GEMINI_KEY_SECRET,
+        key: "",
+        engine: gemini,
+        withFallback: this.withFallback(webEngine, "gemini", gemini),
+        describe: describeGeminiError,
+        usageText: () => {
+          const used = geminiUsage.get();
+          const mb = (this.paged.gemini.cacheBytes / 1024 / 1024).toFixed(0);
+          return `今天约 ${used.requests} 次请求、${used.chars.toLocaleString()} 字；本机缓存 ${mb} MB（本机统计。免费层按每日请求数限制，未开结算的项目才免费；以 AI Studio 为准）`;
+        },
+        listVoices: async (key) => {
+          const models = await listGeminiTtsModels(key).catch(() => [] as string[]);
+          this.view.setCloudState("gemini", { models: models.length ? models : GEMINI_PRESET_MODELS });
+          return GEMINI_VOICES;
+        },
+        sample: "你好，这是 Gemini 语音的试听。轻小说朗读听起来会是这个样子。",
+      },
+      fish: {
+        name: "Fish Audio",
+        secret: FISH_KEY_SECRET,
+        key: "",
+        engine: fish,
+        withFallback: this.withFallback(webEngine, "fish", fish),
+        describe: describeFishError,
+        usageText: () => {
+          const used = fishUsage.get();
+          const mb = (this.paged.fish.cacheBytes / 1024 / 1024).toFixed(0);
+          const model = FISH_MODELS.find(([id]) => id === this.settings.fishModel)?.[1] ?? this.settings.fishModel;
+          return `今天约 ${used.requests} 次请求、${used.chars.toLocaleString()} 字；本机缓存 ${mb} MB（本机统计。当前模型：${model}；免费模型按“合理使用”不限量，付费模型按字节计费，中文约 3 字节/字；以 Fish Audio 后台为准）`;
+        },
+        listVoices: (key) => listFishVoices(key),
+        sample: "你好，这是 Fish Audio 语音的试听。轻小说朗读听起来会是这个样子。",
+      },
+    };
+    return { webEngine, cloud, paged, secrets: new SecretStore() };
+  }
+
+  private loadAudioManifest(chapter: string): Promise<ChapterAudioManifest> {
+    const version = this.settings.libraryVersion;
+    if (this.manifestRequest?.chapter === chapter && this.manifestRequest.version === version) return this.manifestRequest.promise;
+    const promise = this.host.libraryAudio!(this.buffer.bookId, chapter, version);
+    this.manifestRequest = { chapter, version, promise };
+    void promise.then(manifest => {
+      if (!this.disposed && this.manifestRequest?.promise === promise) {
+        this.manifestRequest.result = manifest;
+        this.view.setLibraryVersions(manifest.versions, manifest.cues.length > 0);
+      }
+    }, () => {
+      if (this.manifestRequest?.promise === promise) this.manifestRequest = undefined;
+    });
+    return promise;
+  }
+
+  private async nextAudioChapter(chapter: string): Promise<ReaderParagraph | undefined> {
+    const generation = this.generation;
+    for (;;) {
+      const index = this.buffer.chapters.findIndex(c => c.chapterId === chapter);
+      if (index < 0 || generation !== this.generation) return;
+      const next = this.buffer.chapters[index + 1]?.paragraphs[0];
+      if (next || !this.buffer.pending) return next;
+      if (!(await this.loadMore())) throw new Error("下一章正文未保存，请返回书库下载");
+    }
+  }
+
+  private followCue(chapter: string, cue?: AudioCue): void {
+    if (!cue) {
+      this.synchronizedCue = undefined;
+      this.view.setActive(undefined);
+      return;
+    }
+    if (this.synchronizedCue === cue) return;
+    const p = this.buffer.find(chapter, cue.pageIndex, cue.paragraphIndex);
+    if (!p) {
+      this.view.setActive(undefined);
+      const chapterPages = this.buffer.chapters.find(c => c.chapterId === chapter)?.pageIndexes;
+      if (chapterPages && cue.pageIndex < chapterPages[0]) {
+        // A seek can precede the first page in the buffer. Load that page without interrupting the audio.
+        if (this.synchronizedCue?.pageIndex !== cue.pageIndex) {
+          this.synchronizedCue = cue;
+          const sequence = ++this.jumpSeq;
+          void this.adapter.fetchPage(this.adapter.pageUrl(this.buffer.bookId, chapter, cue.pageIndex)).then(page => {
+            if (sequence !== this.jumpSeq || !this.player.isActive || this.cursorParagraph()?.chapterId !== chapter) return;
+            this.resetBuffer();
+            this.appendPage(page);
+            this.synchronizedCue = undefined;
+            this.followCue(chapter, cue);
+          }).catch(() => undefined);
+        }
+      } else if (!this.loadFailed && this.buffer.pending?.type === "same-chapter-page") void this.loadMore();
+      return;
+    }
+    this.synchronizedCue = cue;
+    this.view.setSelected(undefined);
+    this.view.setActive(p.id);
+    this.view.follow(p.id);
+    if (this.player instanceof LibraryAudioEngine) this.player.currentId = p.id;
+    this.setCursor(p.id);
   }
 
   // ---------------------------------------------------------------------------
@@ -480,26 +545,26 @@ export class Reader implements PlaybackSource {
     this.view.show();
     this.active = true;
     this.player.setRate(this.settings.rate);
-    this.player.setVoice(this.settings.voiceURI);
-    for (const provider of CLOUD_PROVIDERS) {
-      const slot = this.cloud[provider];
-      slot.key = this.host.managedKeys?.includes(provider)
-        ? MANAGED_KEY
-        : ((await this.secrets.get(slot.secret)) ?? "");
-      if (this.disposed) return;
-      this.view.setCloudState(provider, { keySet: !!slot.key, usage: slot.usageText() });
+    if (this.player instanceof SpeechPlayer) {
+      this.player.setVoice(this.settings.voiceURI);
+      for (const provider of CLOUD_PROVIDERS) {
+        const slot = this.cloud[provider];
+        slot.key = (await this.localSpeech!.secrets.get(slot.secret)) ?? "";
+        if (this.disposed) return;
+        this.view.setCloudState(provider, { keySet: !!slot.key, usage: slot.usageText() });
+      }
+      for (const provider of ["gemini", "fish"] as const) {
+        void this.paged[provider].engine.cacheBytes().then((bytes) => {
+          this.paged[provider].cacheBytes = bytes;
+          this.renderUsage(provider);
+        });
+      }
+      this.applyEngine();
+      if (this.settings.ttsEngine !== "system") void this.refreshCloudVoices(this.settings.ttsEngine);
+      this.view.setVoices(this.voices!.list());
+      this.voices!.onChange(() => this.view.setVoices(this.voices!.list()));
     }
-    for (const provider of ["gemini", "fish"] as const) {
-      void this.paged[provider].engine.cacheBytes().then((bytes) => {
-        this.paged[provider].cacheBytes = bytes;
-        this.renderUsage(provider);
-      });
-    }
-    this.applyEngine();
-    if (this.settings.ttsEngine !== "system") void this.refreshCloudVoices(this.settings.ttsEngine);
     this.setupMediaSession();
-    this.view.setVoices(this.voices.list());
-    this.voices.onChange(() => this.view.setVoices(this.voices.list()));
 
     const onVisibility = () => {
       if (document.visibilityState === "visible") {
@@ -537,7 +602,7 @@ export class Reader implements PlaybackSource {
       this.view.setTitles("Bili Reader");
       this.view.showFatal(message, detail, [
         { label: "重试", primary: true, onClick: () => void this.loadInitial() },
-        { label: "打开原网页", onClick: () => this.exit() },
+        { label: this.host.libraryAudio ? "返回书库" : "打开原网页", onClick: () => this.exit() },
       ]);
       return;
     }
@@ -612,7 +677,7 @@ export class Reader implements PlaybackSource {
     this.generation++;
     this.jumpSeq++;
     this.stopWatching?.();
-    this.voices.dispose();
+    this.voices?.dispose();
     if (!this.mounted) return;
     void this.saveNow();
     this.player.stop();
@@ -714,7 +779,7 @@ export class Reader implements PlaybackSource {
               void this.loadMore();
             },
           },
-          { label: "打开原网页", onClick: () => (location.href = pending.url) },
+          this.host.libraryAudio ? { label: "返回书库", onClick: () => this.exit() } : { label: "打开原网页", onClick: () => (location.href = pending.url) },
         ];
         this.view.setStatus("error", `${message}\n${detail}`, actions);
         return false;
@@ -1092,7 +1157,10 @@ export class Reader implements PlaybackSource {
    */
   togglePlay(): void {
     this.acceptCurrentPosition();
-    if (this.player.state === "error") this.loadFailed = false;
+    if (this.player.state === "error") {
+      this.loadFailed = false;
+      this.manifestRequest = undefined;
+    }
     const at = this.player.currentId;
     const cur = this.cursorId;
     if (!this.player.isActive && this.player.state !== "idle" && cur && at && cur !== at && !this.view.isOnScreen(at)) {
@@ -1133,6 +1201,10 @@ export class Reader implements PlaybackSource {
     const prev = this.cursorId ? this.buffer.get(this.cursorId) : undefined;
     this.cursorId = id;
     if (!prev || prev.chapterId !== p.chapterId) {
+      if (this.host.libraryAudio) {
+        this.view.setLibraryVersions([]);
+        void this.loadAudioManifest(p.chapterId).catch(() => undefined);
+      }
       this.view.setTitles(this.buffer.bookTitle, this.buffer.chapterOf(id)?.title);
       this.updateMediaMetadata(this.buffer.chapterOf(id)?.title);
     }
@@ -1149,10 +1221,10 @@ export class Reader implements PlaybackSource {
     if (this.loadFailed) return;
     // Gemini and Fish Audio generate whole pages ahead, so they need those pages loaded.
     const t = this.settings.ttsEngine;
-    const pagesAhead = t === "gemini" ? this.settings.geminiAhead : t === "fish" ? this.settings.fishAhead : 0;
+    const pagesAhead = this.host.libraryAudio ? 0 : t === "gemini" ? this.settings.geminiAhead : t === "fish" ? this.settings.fishAhead : 0;
     if (
       this.buffer.remainingAfter(id) < PREFETCH_REMAINING ||
-      this.pagesFrom(id, pagesAhead + 1, Infinity).pages.length <= pagesAhead
+      (pagesAhead > 0 && this.pagesFrom(id, pagesAhead + 1, Infinity).pages.length <= pagesAhead)
     ) {
       void this.loadMore();
     }
@@ -1162,7 +1234,7 @@ export class Reader implements PlaybackSource {
   private pageEngineOptions(provider: PageProvider, maxChunk: number, usage: PageEngineOptions["usage"]): PageEngineOptions {
     return {
       pages: (id, count) => this.pagesFrom(id, count, maxChunk),
-      timeline: (id, prefix) => this.chapterTimeline(provider, id, prefix, maxChunk),
+      timeline: (id, prefix) => this.chapterTimeline(id, prefix, maxChunk),
       onTrack: (position) => {
         if (!this.disposed && this.settings.ttsEngine === provider) this.setTrack(position);
       },
@@ -1210,10 +1282,9 @@ export class Reader implements PlaybackSource {
    * The chapter of `id` as one track: from the host, or else from its pages
    * when all of them are loaded (segments split as the page engines split them).
    */
-  private async chapterTimeline(provider: PageProvider, id: string, prefix: string, maxChunk: number): Promise<ChapterTimeline | undefined> {
+  private async chapterTimeline(id: string, prefix: string, maxChunk: number): Promise<ChapterTimeline | undefined> {
     const ch = this.buffer.chapterOf(id);
     if (!ch) return undefined;
-    if (this.host.chapterTimeline) return this.host.chapterTimeline(this.buffer.bookId, ch.chapterId, provider, prefix);
     const pages = [...new Set(ch.pageIndexes)].sort((a, b) => a - b);
     if (ch.pageCount === undefined || pages.length !== ch.pageCount || pages.some((p, i) => p !== i)) return undefined;
     const segments: TimelineSegment[] = [];
@@ -1288,6 +1359,14 @@ export class Reader implements PlaybackSource {
     this.settings = s;
     this.view.applySettings(s);
     void this.settingsStore.save(s);
+    if (this.player instanceof LibraryAudioEngine) {
+      if (s.libraryVersion !== prev.libraryVersion) {
+        this.player.stop();
+        const chapter = this.cursorParagraph()?.chapterId;
+        if (chapter) void this.loadAudioManifest(chapter).catch(() => undefined);
+      }
+      return;
+    }
     if (prev.azureBuffer !== s.azureBuffer) for (const slot of Object.values(this.cloud)) slot.engine.setPrefetchCount(s.azureBuffer);
     const engineChanged =
       prev.ttsEngine !== s.ttsEngine ||
@@ -1315,9 +1394,9 @@ export class Reader implements PlaybackSource {
   // ---------------------------------------------------------------------------
   // Speech engines
 
-  private withFallback(provider: CloudProvider, engine: SpeechEngine): FallbackSpeechEngine {
+  private withFallback(webEngine: WebSpeechEngine, provider: CloudProvider, engine: SpeechEngine): FallbackSpeechEngine {
     const name = { azure: "Azure", google: "Google", gemini: "Gemini", fish: "Fish Audio" }[provider];
-    return new FallbackSpeechEngine(engine, this.webEngine, {
+    return new FallbackSpeechEngine(engine, webEngine, {
       onFallback: (code, retryAt) => {
         const when = Number.isFinite(retryAt)
           ? `，${Math.max(1, Math.round((retryAt - Date.now()) / 60_000))} 分钟内自动重试`
@@ -1345,6 +1424,7 @@ export class Reader implements PlaybackSource {
 
   /** Selects the engine for the current settings; a fresh choice retries the cloud service after a fallback. */
   private applyEngine(): void {
+    if (!(this.player instanceof SpeechPlayer)) return;
     for (const provider of CLOUD_PROVIDERS) {
       const slot = this.cloud[provider];
       slot.withFallback.reset();
@@ -1363,10 +1443,9 @@ export class Reader implements PlaybackSource {
   }
 
   private async setCloudKey(provider: CloudProvider, key: string): Promise<void> {
-    if (this.host.managedKeys?.includes(provider)) return;
     const slot = this.cloud[provider];
     slot.key = key;
-    await this.secrets.set(slot.secret, key);
+    await this.localSpeech!.secrets.set(slot.secret, key);
     this.view.setCloudState(provider, { keySet: !!key });
     this.applyEngine();
     if (key) void this.refreshCloudVoices(provider);
@@ -1376,10 +1455,7 @@ export class Reader implements PlaybackSource {
     const slot = this.cloud[provider];
     if (!slot.key) return;
     try {
-      const voices =
-        this.host.listVoices && this.host.managedKeys?.includes(provider)
-          ? await this.host.listVoices(provider)
-          : await slot.listVoices(slot.key);
+      const voices = await slot.listVoices(slot.key);
       const where = provider === "azure" ? `（${this.settings.azureRegion}）` : "";
       this.view.setCloudState(provider, { voices, status: `已连接 ${slot.name}${where}` });
     } catch (err) {
@@ -1410,8 +1486,8 @@ export class Reader implements PlaybackSource {
         version: this.version,
         userAgent: navigator.userAgent,
         url: location.href,
-        engine: this.settings.ttsEngine,
-        cloudFallback: this.settings.ttsEngine === "system" ? null : (this.cloud[this.settings.ttsEngine].withFallback.fallbackReason ?? null),
+        engine: this.host.libraryAudio ? "library" : this.settings.ttsEngine,
+        cloudFallback: this.host.libraryAudio || this.settings.ttsEngine === "system" ? null : (this.cloud[this.settings.ttsEngine].withFallback.fallbackReason ?? null),
         loads: this.adapter.getDiagnostics?.() ?? [],
       },
       null,
@@ -1448,6 +1524,7 @@ export class Reader implements PlaybackSource {
    * when the chapter isn't available as one track.
    */
   private setTrack(position: TrackPosition | undefined): void {
+    if (this.host.libraryAudio) this.view.setLibraryTrack(position);
     const ms = (navigator as Navigator & { mediaSession?: MediaSession }).mediaSession;
     if (!ms?.setPositionState) return;
     try {
@@ -1467,6 +1544,7 @@ export class Reader implements PlaybackSource {
 
   /** Plays from the paragraph at `seconds` into the chapter's track (loading its page if needed). */
   private async seekTrack(seconds: number): Promise<void> {
+    if (this.player instanceof LibraryAudioEngine) return this.player.seek(seconds);
     const t = this.settings.ttsEngine;
     if (t !== "gemini" && t !== "fish") return;
     const engine = this.paged[t].engine;

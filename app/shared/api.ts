@@ -7,7 +7,42 @@ import type { ChapterTimeline } from "../../src/speech/PageSpeechEngine";
 
 export type PageProvider = "gemini" | "fish";
 
-/** What decides how generated audio sounds: chapters made with another profile are regenerated. */
+export interface GenerationSettings {
+  provider: PageProvider;
+  fishModel: string;
+  fishVoice: string;
+  geminiModel: string;
+  geminiVoice: string;
+  geminiStyle: string;
+}
+
+export interface ChapterAudioVersion {
+  id: string;
+  label: string;
+  isDefault: boolean;
+  bytes: number;
+  duration?: number;
+}
+
+export interface AudioCue {
+  pageIndex: number;
+  paragraphIndex: number;
+  start: number;
+  end: number;
+}
+
+/** Published chapter audio; an explicitly requested missing version has no audioUrl. */
+export interface ChapterAudioManifest {
+  chapterId: string;
+  versions: ChapterAudioVersion[];
+  selectedVersion?: string;
+  audioUrl?: string;
+  duration?: number;
+  cues: AudioCue[];
+  silent: boolean;
+}
+
+/** Fixed generation provenance of a stored audio version. */
 export interface VoiceProfile {
   provider: PageProvider;
   model: string;
@@ -21,6 +56,8 @@ export type JobStatus = "queued" | "running" | "done" | "failed" | "cancelled";
 export type JobKind = "chapter" | "text" | "export";
 /** Why a chapter was queued: following the reading position, or asked for. */
 export type JobReason = "follow" | "manual";
+/** missing: any complete resource suffices; current: explicitly add the captured profile. */
+export type GenerationMode = "missing" | "current";
 
 export interface JobInfo {
   id: number;
@@ -60,7 +97,7 @@ export interface BookSummary {
   position?: ReadingPosition;
   /** Chapters with a link in the catalog. */
   chapters: number;
-  /** Chapters whose audio matches the current voice. */
+  /** Chapters with any complete stored audio version. */
   audioChapters: number;
   /** Chapter index (0-based, among linked chapters) of the reading position. */
   readIndex?: number;
@@ -78,7 +115,7 @@ export interface BookSummary {
   loadError?: string;
 }
 
-export type ChapterAudioState = "none" | "stale" | "queued" | "running" | "done" | "failed";
+export type ChapterAudioState = "none" | "queued" | "running" | "done" | "failed";
 /** done: the whole text is saved in the library; partial: only what the site sent (incomplete). */
 export type ChapterTextState = "none" | "partial" | "queued" | "running" | "done" | "failed";
 
@@ -86,6 +123,7 @@ export interface ChapterInfo {
   chapterId?: string;
   title: string;
   audio: ChapterAudioState;
+  versions?: ChapterAudioVersion[];
   /** Percent done while running. */
   progress?: number;
   message?: string;
@@ -168,6 +206,7 @@ export interface BookVoices {
 }
 
 export interface ServerSettings {
+  tts: GenerationSettings;
   siteOrigin: string;
   /** Sent with site requests (e.g. `cf_clearance=…`), to pass a bot check solved in a browser. */
   cookie: string;

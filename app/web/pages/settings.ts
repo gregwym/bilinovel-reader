@@ -1,24 +1,22 @@
 import { h } from "../../../src/utils/dom";
-import { DEFAULT_SETTINGS, type Settings } from "../../../src/reader/ProgressStore";
 import { GEMINI_PRESET_MODELS, GEMINI_VOICES } from "../../../src/speech/GeminiSpeechEngine";
 import { FISH_MODELS } from "../../../src/speech/FishSpeechEngine";
 import type { AzureVoice } from "../../../src/speech/AzureSpeechEngine";
 import { bookTemplate } from "../../shared/template";
-import type { AppInfo, LibraryStats, PageProbe, PageProvider, RescanResult, ServerSettings, ServerSettingsUpdate, SiteFailure } from "../../shared/api";
+import type { AppInfo, GenerationSettings, LibraryStats, PageProbe, PageProvider, RescanResult, ServerSettings, ServerSettingsUpdate, SiteFailure } from "../../shared/api";
 import { api } from "../api";
 import { offlineSupported, removeSaved, savedBooks, usage } from "../offline";
 import { act, formatBytes, stepper, toast, topbar, type Page } from "../ui";
 
-const READER_SETTINGS_KEY = "biliReader.settings";
 type Usage = Record<PageProvider, { requests: number; chars: number }>;
-type Data = [ServerSettings & { usage: Usage }, { value: string | null }, LibraryStats, AppInfo];
+type Data = [ServerSettings & { usage: Usage }, LibraryStats, AppInfo];
 
 /** Voice, keys, site access and library storage. */
 export function settingsPage(): Page {
   const el = h("div", {}, topbar("设置"));
   const body = h("div");
   el.append(body);
-  const PATHS = ["/api/settings", `/api/kv/${READER_SETTINGS_KEY}`, "/api/library/stats", "/api/info"];
+  const PATHS = ["/api/settings", "/api/library/stats", "/api/info"];
   /** What is shown; edited fields aren't redrawn under the user when the server's answer comes. */
   let shown = "";
   let touched = false;
@@ -27,7 +25,7 @@ export function settingsPage(): Page {
   const reload = () => void load().catch((err: Error) => toast(err.message));
   // Drawn at once from the last answers; the server's replace them when they come (unless being edited).
   const kept = PATHS.map((p) => api.cached(p));
-  if (kept.every((d) => d !== undefined)) {
+  if ((kept[0] as ServerSettings | undefined)?.tts && kept.every((d) => d !== undefined)) {
     shown = JSON.stringify(kept);
     draw(kept as Data);
   }
@@ -44,10 +42,9 @@ export function settingsPage(): Page {
     draw(data);
   }
 
-  function draw([server, kv, stats, info]: Data) {
-    const reader = { ...DEFAULT_SETTINGS, ...(kv.value ? (JSON.parse(kv.value) as Partial<Settings>) : {}) };
+  function draw([server, stats, info]: Data) {
     body.replaceChildren(
-      ...[voiceCard(server, reader), keysCard(server), siteCard(server), libraryCard(server, stats), offlineCard(), aboutCard(info)].filter(
+      ...[voiceCard(server), keysCard(server), siteCard(server), libraryCard(server, stats), offlineCard(), aboutCard(info)].filter(
         (el): el is HTMLElement => !!el,
       ),
     );
@@ -61,16 +58,18 @@ export function settingsPage(): Page {
 
   // ---------------------------------------------------------------- voice
 
-  function voiceCard(server: ServerSettings, reader: Settings): HTMLElement {
-    const provider: PageProvider =
-      reader.ttsEngine === "gemini" || reader.ttsEngine === "fish"
-        ? reader.ttsEngine
-        : server.keys.fish
-          ? "fish"
-          : "gemini";
-    let current = provider;
+  function voiceCard(server: ServerSettings): HTMLElement {
+    const draft = { ...server.tts };
+    let current = draft.provider;
     const seg = h("div", { class: "segmented" });
     const fields = h("div");
+    const missingKey = h("div", { class: "banner", style: "margin-top:12px" }, "还没有设置这个服务的密钥（见下方）");
+    const readFields = () => {
+      for (const key of ["fishVoice", "fishModel", "geminiVoice", "geminiModel", "geminiStyle"] as const) {
+        const input = fields.querySelector<HTMLInputElement>(`[name=${key}]`);
+        if (input) draft[key] = input.value.trim();
+      }
+    };
     const draw = () => {
       seg.replaceChildren(
         ...(["fish", "gemini"] as const).map((p) =>
@@ -80,6 +79,7 @@ export function settingsPage(): Page {
               type: "button",
               class: p === current ? "on" : "",
               onclick: () => {
+                readFields();
                 current = p;
                 draw();
               },
@@ -88,30 +88,27 @@ export function settingsPage(): Page {
           ),
         ),
       );
-      fields.replaceChildren(...(current === "fish" ? fishFields(reader) : geminiFields(reader)));
+      missingKey.hidden = !!server.keys[current];
+      fields.replaceChildren(...(current === "fish" ? fishFields(draft) : geminiFields(draft)));
     };
     draw();
-    const save = h("button", { class: "btn primary" }, "保存声音");
+    const save = h("button", { class: "btn primary" }, "保存生成设置");
     save.addEventListener("click", () =>
       void act(save, async () => {
-        const next: Settings = { ...reader, ttsEngine: current };
-        for (const input of fields.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>("[name]")) {
-          (next as unknown as Record<string, string>)[input.name] = input.value.trim();
-        }
-        await api.put(`/api/kv/${READER_SETTINGS_KEY}`, { value: JSON.stringify(next) });
-        toast("声音已保存；阅读器和后台生成都会使用这个声音");
+        readFields();
+        await saveServer({ tts: { ...draft, provider: current } }, "已保存，新提交的任务将使用此设置");
         reload();
       }),
     );
     return h(
       "section",
       { class: "card" },
-      h("h2", {}, "声音"),
-      h("p", { class: "hint", style: "margin-top:-6px" }, "阅读器朗读和后台生成共用同一个声音。更换声音后，已有章节会显示为“需重新生成”。"),
+      h("h2", {}, "语音生成"),
+      h("p", { class: "hint", style: "margin-top:-6px" }, "选择以后生成章节音频时使用的服务和声音。"),
       seg,
       fields,
       h("div", { class: "actions" }, save),
-      server.keys[current] ? null : h("div", { class: "banner", style: "margin-top:12px" }, "还没有设置这个服务的密钥（见下方）"),
+      missingKey,
     );
   }
 
@@ -166,7 +163,7 @@ export function settingsPage(): Page {
     return wrap;
   }
 
-  function geminiFields(s: Settings): HTMLElement[] {
+  function geminiFields(s: GenerationSettings): HTMLElement[] {
     return [
       h("label", { class: "field" }, h("span", {}, "模型"), select("geminiModel", s.geminiModel, GEMINI_PRESET_MODELS.map((m) => [m, m]))),
       h("label", { class: "field" }, h("span", {}, "声音"), voiceSelect("geminiVoice", s.geminiVoice, "gemini", GEMINI_VOICES)),
@@ -179,7 +176,7 @@ export function settingsPage(): Page {
     ];
   }
 
-  function fishFields(s: Settings): HTMLElement[] {
+  function fishFields(s: GenerationSettings): HTMLElement[] {
     const custom = h("input", { class: "input", placeholder: "或粘贴 fish.audio/m/… 声音 ID" });
     const voice = voiceSelect("fishVoice", s.fishVoice, "fish", [], "模型默认声音");
     custom.addEventListener("change", () => {

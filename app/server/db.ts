@@ -105,6 +105,23 @@ const MIGRATIONS = [
   );
   create index backup_images_url on backup_images (url);
   `,
+  // Preserve every existing file and record as the chapter's default version.
+  `
+  alter table chapter_audio rename to chapter_audio_old;
+  create table chapter_audio (
+    book_id text not null, chapter_id text not null, profile text not null,
+    file text not null, bytes integer not null, duration real, updated_at integer not null,
+    is_default integer not null default 1 check (is_default in (0, 1)),
+    primary key (book_id, chapter_id, profile)
+  );
+  insert into chapter_audio (book_id, chapter_id, profile, file, bytes, duration, updated_at)
+    select book_id, chapter_id, profile, file, bytes, duration, updated_at from chapter_audio_old;
+  drop table chapter_audio_old;
+  create unique index chapter_audio_default on chapter_audio (book_id, chapter_id) where is_default = 1;
+  alter table jobs add column generation_mode text not null default 'missing' check (generation_mode in ('missing', 'current'));
+  -- Before versions, an export's profile was the generator, never a version selection.
+  update jobs set profile = '' where kind = 'export';
+  `,
 ];
 
 export type Row = Record<string, SQLInputValue>;

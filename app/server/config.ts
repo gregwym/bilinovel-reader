@@ -1,6 +1,7 @@
 import { resolve } from "node:path";
 import type { Db } from "./db";
-import type { PageProvider, ServerSettings, ServerSettingsUpdate } from "../shared/api";
+import type { GenerationSettings, PageProvider, ServerSettings, ServerSettingsUpdate } from "../shared/api";
+import { DEFAULT_SETTINGS, sanitizeSettings } from "../../src/reader/ProgressStore";
 import { DEFAULT_STORAGE_TEMPLATE, bookTemplate } from "../shared/template";
 
 /** Process configuration (environment). Settings editable in the app live in the database (`Settings`). */
@@ -45,6 +46,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, cwd = process.c
       requestIntervalMs: num(env.SITE_REQUEST_INTERVAL_MS, 3000),
       defaultAhead: num(env.DEFAULT_AHEAD, 3),
       storageTemplate: env.STORAGE_TEMPLATE ?? DEFAULT_STORAGE_TEMPLATE,
+      tts: generation(DEFAULT_SETTINGS),
     },
     envKeys: { gemini: env.GEMINI_API_KEY || undefined, fish: env.FISH_API_KEY || undefined },
   };
@@ -64,7 +66,16 @@ export class Settings {
 
   get(): Omit<ServerSettings, "keys"> {
     const saved = this.db.getJson<Partial<ServerSettings>>(SETTINGS_KEY) ?? {};
-    return sanitize({ ...this.config.defaults, ...saved }, this.config.defaults);
+    const legacy = this.db.getJson<Partial<typeof DEFAULT_SETTINGS>>("biliReader.settings") ?? {};
+    const provider = legacy.ttsEngine === "fish" || legacy.ttsEngine === "gemini"
+      ? legacy.ttsEngine : this.key("fish") ? "fish" : "gemini";
+    const tts = saved.tts ?? { ...generation({ ...DEFAULT_SETTINGS, ...legacy }), provider };
+    return sanitize({ ...this.config.defaults, ...saved, tts }, this.config.defaults);
+  }
+
+  /** Run once, after library restore, so later reader syncs cannot change generation. */
+  initializeGeneration(): void {
+    if (!this.db.getJson<Partial<ServerSettings>>(SETTINGS_KEY)?.tts) this.db.setJson(SETTINGS_KEY, this.get());
   }
 
   view(): ServerSettings {
@@ -111,5 +122,15 @@ function sanitize(s: Omit<ServerSettings, "keys">, d: Omit<ServerSettings, "keys
       ? Math.min(50, Math.max(0, Math.round(Number(s.defaultAhead))))
       : d.defaultAhead,
     storageTemplate: bookTemplate(template),
+    tts: generation(s.tts ?? d.tts),
+  };
+}
+
+function generation(s: Partial<GenerationSettings> & { ttsEngine?: typeof DEFAULT_SETTINGS.ttsEngine }): GenerationSettings {
+  const validated = sanitizeSettings({ ...DEFAULT_SETTINGS, ...s });
+  return {
+    provider: s.provider === "fish" || s.ttsEngine === "fish" ? "fish" : "gemini",
+    fishModel: validated.fishModel, fishVoice: validated.fishVoice,
+    geminiModel: validated.geminiModel, geminiVoice: validated.geminiVoice, geminiStyle: validated.geminiStyle,
   };
 }

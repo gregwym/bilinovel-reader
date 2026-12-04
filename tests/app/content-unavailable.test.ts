@@ -82,15 +82,13 @@ afterEach(() => {
 describe("a chapter the site serves as 'content failed to load'", () => {
   it("is reported as upstream-unavailable (not a Reader failure) and never cached as content", async () => {
     const { s, app } = setup();
-    const res = await app.request("/api/page?book=10&chapter=321&page=0");
-    expect(res.status).toBe(503);
-    const body = (await res.json()) as { code: string; error: string; nav: unknown; excerpt: string };
-    expect(body.code).toBe("unavailable");
-    expect(body.error).toContain("不是书库服务故障");
-    expect(body.excerpt).toContain("內容加載失敗");
+    const err = await s.source.page("10", "321", 0).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ContentUnavailableError);
+    expect(err).toMatchObject({ excerpt: expect.stringContaining("內容加載失敗") });
     expect(s.source.cachedPage("10", "321", 0)).toBeUndefined();
     // Asking again goes to the site again rather than serving the error page from the cache.
-    expect((await app.request("/api/page?book=10&chapter=321&page=0")).status).toBe(503);
+    expect((await app.request("/api/page?book=10&chapter=321&page=0")).status).toBe(404);
+    await expect(s.source.page("10", "321", 0)).rejects.toBeInstanceOf(ContentUnavailableError);
     expect(s.db.all("select * from pages where chapter_id = '321'")).toEqual([]);
 
     const { failures } = (await (await app.request("/api/site/diagnostics")).json()) as { failures: SiteFailure[] };
@@ -100,6 +98,7 @@ describe("a chapter the site serves as 'content failed to load'", () => {
   it("shows a page the site sent only the start of, marked incomplete, asks again when opened, and never voices it", async () => {
     const page = errorHtml().replace("<p>內容加載失敗", "<p>在老师告知会举行考试的隔天早上。从这一天起，即将展开考试期间。</p><p>內容加載失敗");
     const { s, app, requests } = setup({ page });
+    await s.source.page("10", "321", 0);
     const res = await app.request("/api/page?book=10&chapter=321&page=0");
     expect(res.status).toBe(200);
     const got = (await res.json()) as PageContent;
@@ -109,6 +108,8 @@ describe("a chapter the site serves as 'content failed to load'", () => {
     expect(s.source.cachedPage("10", "321", 0)?.incomplete).toBe(true);
     const before = requests.filter((r) => r.includes("/321")).length;
     await app.request("/api/page?book=10&chapter=321&page=0");
+    expect(requests.filter((r) => r.includes("/321")).length).toBe(before);
+    await s.source.page("10", "321", 0);
     expect(requests.filter((r) => r.includes("/321")).length).toBe(before + 1);
     // The book page says so; diagnostics too.
     const row = ((await (await app.request("/api/books/10")).json()) as BookDetail).volumes[0].chapters[1];

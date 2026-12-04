@@ -56,6 +56,7 @@ async function settleWithin<T>(p: Promise<T>, ms: number): Promise<{ value: T } 
 }
 
 interface JobRow {
+  profile: string;
   id: number;
   target: string;
   kind: string;
@@ -198,19 +199,6 @@ export class Books {
     return this.get(id)!;
   }
 
-  /** A book the reader opened that isn't in the library yet: added in the background. */
-  ensure(id: string, title?: string): void {
-    if (this.get(id)) return;
-    this.db.run(
-      "insert into books (id, title, added_at, ahead, follow) values (?, ?, ?, ?, 0) on conflict (id) do nothing",
-      id,
-      title ?? `书籍 ${id}`,
-      Date.now(),
-      this.settings.get().defaultAhead,
-    );
-    void this.refresh(id).catch(() => undefined);
-  }
-
   /** Waits like `add` for a refresh to finish; returns the book either way. */
   async refreshWithin(id: string, waitMs = ADD_WAIT_MS): Promise<BookRow> {
     if (!this.get(id)) throw new Error("书籍不存在");
@@ -327,16 +315,18 @@ export class Books {
     };
   }
 
-  /** Chapter ids whose audio matches the current voice. */
-  private audioState(bookId: string): { rows: Map<string, ChapterAudioRow>; current?: string } {
-    const profile = this.tts.profile();
-    const rows = new Map(this.library.chapterAudio(bookId).map((r) => [r.chapter_id, r]));
-    return { rows, current: profile && this.tts.profileId(profile) };
+  /** Any complete stored version makes a chapter ready. Prefer its fixed default for display. */
+  private audioState(bookId: string): { rows: Map<string, ChapterAudioRow> } {
+    const rows = new Map<string, ChapterAudioRow>();
+    for (const row of this.library.chapterAudio(bookId).filter((r) => this.library.available(r))) {
+      if (!rows.has(row.chapter_id) || row.is_default) rows.set(row.chapter_id, row);
+    }
+    return { rows };
   }
 
   summary(book: BookRow, progress = this.progress()): BookSummary {
     const chapters = linkedChapters(bookCatalog(book));
-    const { rows, current } = this.audioState(book.id);
+    const { rows } = this.audioState(book.id);
     const position = this.position(progress[book.id]);
     const readIndex = position ? chapters.findIndex((c) => c.chapterId === position.chapterId) : -1;
     const active = this.db.get<{ n: number }>(
@@ -345,10 +335,9 @@ export class Books {
     )!.n;
     const linked = new Set(chapters.map((c) => c.chapterId));
     let audioChapters = 0;
-    let audioBytes = 0;
+    const audioBytes = this.library.chapterAudio(book.id).filter((r) => this.library.available(r)).reduce((n, r) => n + r.bytes, 0);
     for (const r of rows.values()) {
-      audioBytes += r.bytes;
-      if (r.profile === current && linked.has(r.chapter_id)) audioChapters++;
+      if (linked.has(r.chapter_id)) audioChapters++;
     }
     let textChapters = 0;
     let textBytes = 0;
@@ -378,11 +367,11 @@ export class Books {
     };
   }
 
-  detail(book: BookRow): BookDetail {
+  detail(book: BookRow, version?: string): BookDetail {
     const catalog = bookCatalog(book);
-    const { rows, current } = this.audioState(book.id);
+    const { rows } = this.audioState(book.id);
     const jobs = this.db.all<JobRow>(
-      `select id, target, kind, status, progress, message from jobs
+      `select id, target, kind, profile, status, progress, message from jobs
        where book_id = ? and (status in ('queued', 'running') or (status = 'failed' and updated_at > ?)) order by id`,
       book.id,
       Date.now() - 7 * 86400_000,
@@ -390,15 +379,15 @@ export class Books {
     const chapterJobs = new Map(jobs.filter((j) => j.kind === "chapter").map((j) => [j.target, j]));
     const textJobs = new Map(jobs.filter((j) => j.kind === "text").map((j) => [j.target, j]));
     const texts = savedTexts(this.db, book.id);
-    const exportJobs = new Map(jobs.filter((j) => j.kind === "export").map((j) => [j.target, j]));
+    const exportJobs = new Map(jobs.filter((j) => j.kind === "export" && j.profile === (version ?? "")).map((j) => [j.target, j]));
     const cachedText = this.source.cachedChapters(book.id);
     const volumes: VolumeInfo[] = (catalog?.volumes ?? []).map((v, vi) => {
       const chapters: ChapterInfo[] = v.chapters.map((c) => {
-        const row = c.chapterId ? rows.get(c.chapterId) : undefined;
+        const row = c.chapterId ? this.library.audio(book.id, c.chapterId, version) ?? rows.get(c.chapterId) : undefined;
         const job = c.chapterId ? chapterJobs.get(c.chapterId) : undefined;
         let audio: ChapterAudioState = "none";
-        if (row) audio = row.profile === current ? "done" : "stale";
-        if (job && (job.status !== "failed" || audio !== "done")) audio = job.status as ChapterAudioState;
+        if (row) audio = "done";
+        if (job && audio !== "done") audio = job.status as ChapterAudioState;
         const saved = c.chapterId ? texts.get(c.chapterId) : undefined;
         const textJob = c.chapterId ? textJobs.get(c.chapterId) : undefined;
         let text: ChapterTextState = saved ? (saved.incomplete ? "partial" : "done") : "none";
@@ -407,6 +396,7 @@ export class Books {
           chapterId: c.chapterId,
           title: c.title,
           audio,
+          versions: c.chapterId ? this.library.versions(book.id, c.chapterId) : [],
           progress: job ? Math.round(job.progress * 100) : undefined,
           message: job?.message ?? undefined,
           duration: row?.duration ?? undefined,
@@ -421,7 +411,7 @@ export class Books {
           textBytes: saved?.bytes || undefined,
         };
       });
-      const file = this.library.exportFile(book.id, vi);
+      const file = this.library.exportFile(book.id, vi, version);
       const exp = existsSync(file) ? statSync(file) : undefined;
       const job = exportJobs.get(String(vi));
       return {
@@ -433,7 +423,7 @@ export class Books {
               bytes: exp.size,
               createdAt: exp.mtimeMs,
               stale: chapters.some(
-                (c) => c.chapterId && (c.audio !== "done" || (rows.get(c.chapterId)?.updated_at ?? 0) > exp.mtimeMs),
+                (c) => c.chapterId && (!this.library.audio(book.id, c.chapterId, version) || (this.library.audio(book.id, c.chapterId, version)?.updated_at ?? 0) > exp.mtimeMs),
               ),
             }
           : undefined,

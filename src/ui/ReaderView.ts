@@ -1,3 +1,5 @@
+import type { ChapterAudioVersion } from "../../app/shared/api";
+import type { TrackPosition } from "../speech/PageSpeechEngine";
 import type { Catalog, CatalogChapter, FrameHost, Paragraph } from "../adapters/types";
 import type { PlayerState } from "../speech/SpeechPlayer";
 import type { VoiceInfo } from "../speech/VoiceManager";
@@ -38,6 +40,7 @@ export interface ViewCallbacks {
   onPrev(): void;
   onNext(): void;
   onRate(rate: number): void;
+  onSeek?(seconds: number): void;
   onVoice(voiceURI: string | undefined): void;
   onSettings(settings: Settings): void;
   /** New Azure/Google key entered (empty string clears it). */
@@ -96,6 +99,7 @@ function seg<T>(options: [T, string][], current: T, onPick: (v: T) => void): HTM
 }
 
 export interface ViewOptions {
+  library?: boolean;
   /** Speech engines offered (default: all). */
   engines?: TtsEngine[];
   /** Services whose keys an app hosting the reader keeps. */
@@ -158,6 +162,9 @@ export class ReaderView {
   private playerStatusEl!: HTMLElement;
   private playBtn!: HTMLButtonElement;
   private playIcon!: HTMLElement;
+  private libraryVersions: ChapterAudioVersion[] = [];
+  private libraryPicker?: HTMLElement;
+  private librarySeek?: HTMLInputElement;
   private rateLabel!: HTMLElement;
   private rateSelect!: HTMLSelectElement;
   private sheetEl?: HTMLElement;
@@ -248,6 +255,11 @@ export class ReaderView {
     for (const r of RATE_OPTIONS) this.rateSelect.append(h("option", { value: String(r) }, formatRate(r)));
     this.rateSelect.addEventListener("change", () => this.cb.onRate(Number(this.rateSelect.value)));
 
+    if (this.options.library) {
+      this.libraryPicker = h("label", { class: "br-rate", hidden: true }, h("span", {}, "版本"));
+      this.librarySeek = h("input", { type: "range", min: 0, step: 0.1, hidden: true, style: "width:100%", "aria-label": "章节播放位置" });
+      this.librarySeek.addEventListener("change", () => this.cb.onSeek?.(Number(this.librarySeek?.value)));
+    }
     this.playIcon = h("span", { class: "br-play-icon" }, svg(ICONS.play));
     this.playBtn = h("button", { class: "br-play", "aria-label": "播放", onclick: () => this.cb.onTogglePlay() }, this.playIcon);
     this.playerStatusEl = h("div", { class: "br-player-status" });
@@ -258,6 +270,7 @@ export class ReaderView {
         "div",
         { class: "br-player-card" },
         this.playerStatusEl,
+        this.librarySeek,
         h(
           "div",
           { class: "br-player-controls" },
@@ -265,6 +278,7 @@ export class ReaderView {
           iconBtn(ICONS.prev, "上一段", () => this.cb.onPrev()),
           this.playBtn,
           iconBtn(ICONS.next, "下一段", () => this.cb.onNext()),
+          this.libraryPicker,
         ),
       ),
     );
@@ -612,7 +626,8 @@ export class ReaderView {
    */
   revealOnReturn(cursorId: string | undefined, listening: boolean): void {
     if (listening) {
-      if (this.activeId) this.bringIntoBand(this.activeId, "instant");
+      const target = this.activeId ?? (this.options.library ? cursorId : undefined);
+      if (target) this.bringIntoBand(target, "instant");
     } else if (cursorId && !this.isOnScreen(cursorId)) {
       this.bringIntoBand(cursorId, "instant");
     }
@@ -716,6 +731,41 @@ export class ReaderView {
 
   setPlayerMessage(message: string): void {
     this.playerStatusEl.textContent = message;
+  }
+
+  setLibraryVersions(versions: ChapterAudioVersion[], hasCues = false): void {
+    const jumps = this.playerEl.querySelectorAll<HTMLButtonElement>(".br-player-controls .br-icon-btn");
+    const labels = hasCues ? ["上一段", "下一段"] : ["后退 15 秒", "前进 15 秒"];
+    jumps.forEach((btn, i) => {
+      btn.title = labels[i];
+      btn.setAttribute("aria-label", labels[i]);
+    });
+    this.chipEl.textContent = hasCues ? "▶ 从这里播放" : "▶ 播放本章";
+    this.libraryVersions = versions;
+    if (this.libraryPicker) {
+      this.libraryPicker.hidden = !this.settings.libraryVersion && versions.length < 2;
+      this.libraryPicker.replaceChildren(h("span", {}, "版本"), this.versionSelect());
+    }
+    this.renderSheetIfOpen();
+  }
+
+  private versionSelect(): HTMLSelectElement {
+    const picker = h("select", { "aria-label": "播放版本" });
+    picker.append(h("option", { value: "" }, "各章默认版"));
+    for (const v of this.libraryVersions) picker.append(h("option", { value: v.id }, v.label + (v.isDefault ? "（本章默认）" : "")));
+    const selected = this.settings.libraryVersion;
+    if (selected && !this.libraryVersions.some(v => v.id === selected)) picker.append(h("option", { value: selected }, "所选版本（本章缺少）"));
+    picker.value = selected ?? "";
+    picker.addEventListener("change", () => this.update({ libraryVersion: picker.value || undefined }));
+    return picker;
+  }
+
+  setLibraryTrack(track?: TrackPosition): void {
+    if (!this.librarySeek) return;
+    this.librarySeek.hidden = !track;
+    if (!track) return;
+    this.librarySeek.max = String(track.duration);
+    if (!this.librarySeek.matches(":active")) this.librarySeek.value = String(track.position);
   }
 
   setVoices(voices: VoiceInfo[]): void {
@@ -923,7 +973,7 @@ export class ReaderView {
       this.cb.onVoice(uri);
     });
 
-    const engineRows = s.ttsEngine === "system" ? [row("声音", voiceSelect)] : this.renderCloudRows(s.ttsEngine, row);
+    const engineRows = this.options.library ? [row("播放版本", this.versionSelect())] : s.ttsEngine === "system" ? [row("声音", voiceSelect)] : this.renderCloudRows(s.ttsEngine, row);
 
     const close = () => this.closeSheet();
     const sheet = h(
@@ -972,7 +1022,7 @@ export class ReaderView {
           (v) => this.update({ theme: v }),
         ),
       ),
-      row(
+      !this.options.library && row(
         "朗读",
         seg<Settings["ttsEngine"]>(
           (

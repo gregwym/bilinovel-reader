@@ -42,6 +42,7 @@ export function createServices(config: Config, version: string, options: Service
   source.setBackup((b, c, i) => backup.page(b, c, i));
   // A new install (or a lost database) reads back what the library holds.
   const restored = backup.restore();
+  settings.initializeGeneration();
   if (restored.books) console.log(`[backup] restored ${restored.books} book(s) from the library`);
   const books = new Books(db, settings, source, client, library, tts, ffmpeg);
   const jobs = new Jobs(db, source, tts, library, ffmpeg, options.now);
