@@ -11,7 +11,7 @@ export function bookVoices(book: BookRow, tts: Tts, library: Library): BookVoice
     const p = tts.parseProfileId(row.profile);
     if (!p) continue;
     const v = voices.get(row.profile) ?? {
-      ...p, id: row.profile, label: row.profile.split("|").filter(Boolean).join(" · "),
+      ...p, id: row.profile, label: tts.versionLabel(row.profile),
       current: row.profile === current, switchable: false, chapterFiles: 0,
       segments: 0, bytes: 0, chapters: 0, partial: 0,
     };

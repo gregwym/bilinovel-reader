@@ -8,6 +8,7 @@ import { ContentUnavailableError, FetchError, ParseError } from "../../src/adapt
 import { parseChapterUrl } from "../../src/adapters/bilinovel/url";
 import { SpeechEngineError } from "../../src/speech/SpeechEngine";
 import { GEMINI_VOICES } from "../../src/speech/GeminiSpeechEngine";
+import { FISH_VOICE_ID } from "../../src/speech/FishSpeechEngine";
 import { segmentKey, type TimelineSegment } from "../../src/speech/PageSpeechEngine";
 import { mergeProgress, type SavedProgress } from "../../src/reader/ProgressStore";
 import type { AppInfo, BookVoices, ChapterSegments, DownloadResult, GenerateResult, GenerationMode, PageProvider, ServerSettingsUpdate, TimelineResult } from "../shared/api";
@@ -243,13 +244,16 @@ export function createApp(d: AppDeps): Hono {
     const book = d.books.get(c.req.param("id"));
     if (!book) return c.json({ error: "书籍不存在" }, 404);
     const detail = d.books.detail(book, c.req.query("version"));
-    return c.json({ ...detail, profileLabel: detail.profile ? d.tts.profileId(detail.profile).split("|").filter(Boolean).join(" · ") : undefined });
+    if (detail.profile?.provider === "fish") void d.tts.loadFishNames([detail.profile.voice]);
+    return c.json({ ...detail, profileLabel: detail.profile ? d.tts.versionLabel(d.tts.profileId(detail.profile)) : undefined });
   });
 
-  app.get("/api/books/:id/voices", (c) => {
+  app.get("/api/books/:id/voices", async (c) => {
     const book = d.books.get(c.req.param("id"));
     if (!book) return c.json({ error: "书籍不存在" }, 404);
     const result = bookVoices(book, d.tts, d.library);
+    await d.tts.loadFishNames(result.voices.filter(v => v.provider === "fish").map(v => v.voice));
+    for (const voice of result.voices) voice.label = d.tts.versionLabel(voice.id);
     return c.json({ voices: result.voices, chapters: result.chapters } satisfies BookVoices);
   });
 
@@ -646,6 +650,13 @@ export function createApp(d: AppDeps): Hono {
       }
       return errorResponse(c, err);
     }
+  });
+
+  app.get("/api/voices/fish/:id", async (c) => {
+    const id = c.req.param("id");
+    if (!FISH_VOICE_ID.test(id)) return c.json({ error: "声音 ID 无效" }, 400);
+    await d.tts.loadFishNames([id]);
+    return c.json({ name: d.tts.fishVoiceName(id) ?? null });
   });
 
   app.get("/api/voices/:provider", async (c) => {

@@ -37,6 +37,7 @@ export const READER_SETTINGS_KEY = "biliReader.settings";
 export const PROVIDERS: PageProvider[] = ["gemini", "fish"];
 /** Gemini reading directions by hash (cache keys only hold the hash). */
 const STYLES_KEY = "server.geminiStyles";
+const FISH_NAME_KEY = "server.fishVoiceName:";
 /** Paragraph timing method; segments timed by an older one are aligned again when played. */
 const BOUNDS_VERSION = 1;
 const PROVIDER_LABEL: Record<PageProvider, string> = { gemini: "Gemini", fish: "Fish Audio" };
@@ -81,10 +82,8 @@ export class Tts {
   private readonly inflight = new Map<string, Promise<StoredAudio>>();
   /** Playing time of stored segments, by where their audio is. */
   private readonly durations = new Map<string, number>();
-  /** Fish Audio voice names by id ("" while unknown), and when they were last looked up. */
-  private readonly fishNames = new Map<string, string>();
-  private fishNamesAt = 0;
-  private fishNamesLoading?: Promise<void>;
+  private readonly fishNameLoads = new Map<string, Promise<void>>();
+  private readonly fishNameRetryAt = new Map<string, number>();
 
   constructor(
     private readonly db: Db,
@@ -146,27 +145,37 @@ export class Tts {
     return segmentKey(profileId.slice(profileId.indexOf("|") + 1), texts);
   }
 
-  /** A readable name for a voice: Fish Audio names are looked up (and cached) in the background. */
+  /** A readable name from local metadata; playback never starts a remote lookup. */
   voiceLabel(p: VoiceProfile): string {
     let name: string;
     if (p.provider === "gemini") name = GEMINI_VOICES.find((v) => v.shortName === p.voice)?.label ?? p.voice;
     else if (!p.voice) name = "模型默认声音";
-    else {
-      name = this.fishNames.get(p.voice) || `${p.voice.slice(0, 8)}…`;
-      if (!this.fishNames.has(p.voice) || Date.now() - this.fishNamesAt > 3600_000) void this.loadFishNames([p.voice]);
-    }
+    else name = this.fishVoiceName(p.voice) || `${p.voice.slice(0, 8)}…`;
     return `${PROVIDER_LABEL[p.provider]} · ${name}`;
+  }
+
+  versionLabel(id: string): string {
+    const profile = this.parseProfileId(id);
+    return profile?.provider === "fish"
+      ? `${this.voiceLabel(profile)} · ${profile.model}`
+      : id.split("|").filter(Boolean).join(" · ");
+  }
+
+  /** Successful names survive reloads and server restarts in the existing key-value store. */
+  fishVoiceName(id: string): string | undefined {
+    return FISH_VOICE_ID.test(id) ? this.db.getKv(FISH_NAME_KEY + id) : undefined;
   }
 
   /** Looks up only the stored Fish Audio voice IDs, without loading a voice catalogue. */
   loadFishNames(ids: string[]): Promise<void> {
     const key = this.settings.key("fish");
     if (!key) return Promise.resolve();
-    const missing = () => ids.filter((id) => FISH_VOICE_ID.test(id) && !this.fishNames.get(id));
-    this.fishNamesLoading ??= (async () => {
-      this.fishNamesAt = Date.now();
-      for (const id of missing()) {
-        this.fishNames.set(id, "");
+    return Promise.all([...new Set(ids)].filter(id => FISH_VOICE_ID.test(id)).map(id => {
+      if (this.fishVoiceName(id)) return;
+      const pending = this.fishNameLoads.get(id);
+      if (pending) return pending;
+      if (Date.now() < (this.fishNameRetryAt.get(id) ?? 0)) return;
+      const lookup = (async () => {
         try {
           const res = await this.request({
             method: "GET",
@@ -174,14 +183,20 @@ export class Tts {
             headers: { Authorization: `Bearer ${key}` },
             timeoutMs: 20_000,
           });
-          const body = res.status === 200 ? (JSON.parse(bodyText(res)) as { title?: unknown }) : {};
-          if (typeof body.title === "string" && body.title) this.fishNames.set(id, body.title);
+          const body: unknown = res.status === 200 ? JSON.parse(bodyText(res)) : undefined;
+          if (body && typeof body === "object" && "title" in body && typeof body.title === "string" && body.title.trim()) {
+            this.db.setKv(FISH_NAME_KEY + id, body.title.trim());
+          }
         } catch {
-          // Shown by id until the next lookup.
+          // A failed lookup leaves saved names and generation settings alone.
         }
-      }
-    })().finally(() => (this.fishNamesLoading = undefined));
-    return this.fishNamesLoading;
+      })().finally(() => {
+        this.fishNameLoads.delete(id);
+        this.fishNameRetryAt.set(id, Date.now() + 3600_000);
+      });
+      this.fishNameLoads.set(id, lookup);
+      return lookup;
+    })).then(() => undefined);
   }
 
   config<P extends PageProvider>(provider: P, voice: VoiceRequest = {}): Configs[P] {

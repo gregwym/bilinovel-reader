@@ -213,7 +213,7 @@ export class Library {
 
   versions(bookId: string, chapterId: string): ChapterAudioVersion[] {
     return this.chapterAudio(bookId).filter((r) => r.chapter_id === chapterId && this.available(r)).map((r) => ({
-      id: r.profile, label: r.profile.split("|").filter(Boolean).join(" · "),
+      id: r.profile, label: this.tts.versionLabel(r.profile),
       isDefault: !!r.is_default, bytes: r.bytes, duration: r.duration ?? undefined,
     }));
   }
