@@ -373,6 +373,11 @@ describe("library server", () => {
     expect((await call("/api/books/5369/chapters/180204/timeline?provider=azure&prefix=x")).status).toBe(400);
   });
 
+  it("no longer exposes a Fish voice catalogue while keeping Gemini presets", async () => {
+    expect((await call("/api/voices/fish")).status).toBe(404);
+    expect((await call("/api/voices/gemini")).status).toBe(200);
+  });
+
   it.skipIf(!hasFfmpeg)("previews a voice once, then from the cache", async () => {
     ttsRequests = [];
     const url = "/api/voices/fish/preview?voice=0123456789abcdef0123456789abcdef&model=s2.1-pro-free";

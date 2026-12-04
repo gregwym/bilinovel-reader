@@ -8,7 +8,6 @@ import { ContentUnavailableError, FetchError, ParseError } from "../../src/adapt
 import { parseChapterUrl } from "../../src/adapters/bilinovel/url";
 import { SpeechEngineError } from "../../src/speech/SpeechEngine";
 import { GEMINI_VOICES } from "../../src/speech/GeminiSpeechEngine";
-import { listFishVoices } from "../../src/speech/FishSpeechEngine";
 import { segmentKey, type TimelineSegment } from "../../src/speech/PageSpeechEngine";
 import { mergeProgress, type SavedProgress } from "../../src/reader/ProgressStore";
 import type { AppInfo, BookVoices, ChapterSegments, DownloadResult, GenerateResult, GenerationMode, PageProvider, ServerSettingsUpdate, TimelineResult } from "../shared/api";
@@ -652,14 +651,7 @@ export function createApp(d: AppDeps): Hono {
   app.get("/api/voices/:provider", async (c) => {
     const provider = c.req.param("provider");
     if (provider === "gemini") return c.json(GEMINI_VOICES);
-    if (provider !== "fish") return c.json([], 404);
-    const key = d.settings.key("fish");
-    if (!key) return c.json({ error: describeError("fish", "config"), code: "config" }, 400);
-    try {
-      return c.json(await listFishVoices(key));
-    } catch (err) {
-      return errorResponse(c, err);
-    }
+    return c.json([], 404);
   });
 
   // -------------------------------------------------------------------------

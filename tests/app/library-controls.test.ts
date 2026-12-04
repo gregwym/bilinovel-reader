@@ -22,6 +22,9 @@ it("saves both providers' draft values to system settings without reading or wri
   vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
     paths.push(path);
     if (init.method === "PUT") writes.push(JSON.parse(String(init.body)));
+    if (path === "https://docs.fish.audio/api-reference/openapi.json") return Response.json({ paths: {
+      "/v1/tts": { post: { parameters: [{ in: "header", name: "model", schema: { enum: ["s2.1-pro-free", "drama-3"] } }] } },
+    } });
     if (path === "/api/settings") return Response.json({ tts, keys: { fish: true, gemini: true }, storageTemplate: "{chapter}" });
     if (path === "/api/site/diagnostics") return Response.json({ failures: [] });
     if (path.startsWith("/api/voices")) return Response.json([]);
@@ -29,7 +32,7 @@ it("saves both providers' draft values to system settings without reading or wri
   });
   const { el } = settingsPage();
   document.body.append(el);
-  await vi.waitFor(() => expect(el.querySelector("select[name=fishModel]")).toBeTruthy());
+  await vi.waitFor(() => expect(el.querySelector('select[name=fishModel] option[value="drama-3"]')).toBeTruthy());
   el.querySelector<HTMLSelectElement>("select[name=fishModel]")!.value = "drama-3";
   button(el, "Gemini").click();
   el.querySelector<HTMLTextAreaElement>("textarea[name=geminiStyle]")!.value = "轻声";
